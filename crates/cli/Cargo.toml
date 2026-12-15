@@ -1,0 +1,13 @@
+[package]
+name = "threadline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Command-line tools for Threadline captures"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+threadline-store = { path = "../store" }
+
+[dev-dependencies]
+tempfile = "3"

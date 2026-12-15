@@ -4,7 +4,7 @@ use std::process::Command;
 
 use rusqlite::Connection;
 use tempfile::tempdir;
-use threadline_store::Store;
+use threadline_store::{Store, verify};
 
 const HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
@@ -138,6 +138,10 @@ fn inconsistent_index_entries_fail_reads_and_duplicate_puts() {
             .unwrap();
         assert!(store.get(HASH).is_err(), "{change}");
         assert!(store.put("text", b"hello").is_err(), "{change}");
+        let report = verify(dir.path()).unwrap();
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.problems.len(), 1, "{change}");
+        assert!(report.problems[0].contains(HASH), "{change}");
     }
 }
 
@@ -171,6 +175,7 @@ fn unsupported_databases_are_left_intact() {
         index(dir.path()).execute_batch(ddl).unwrap();
         let path = dir.path().join("store.db");
         let before = fs::read(&path).unwrap();
+        assert!(verify(dir.path()).is_err());
         assert!(Store::open(dir.path()).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -180,6 +185,36 @@ fn unsupported_databases_are_left_intact() {
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read_to_string(lock).unwrap(), "previous writer");
     }
+}
+
+#[test]
+fn verification_continues_after_malformed_rows_in_digest_order() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.put("text", b"hello").unwrap();
+    let db = index(dir.path());
+    db.execute("UPDATE blob SET bytes = 'unknown'", []).unwrap();
+    db.execute(
+        "INSERT INTO blob(hash, kind, bytes, path) VALUES ('../x', 'text', 5, 'outside')",
+        [],
+    )
+    .unwrap();
+
+    let report = verify(dir.path()).unwrap();
+    assert_eq!(report.checked, 2);
+    assert_eq!(report.problems.len(), 2);
+    assert!(report.problems[0].contains("../x"));
+    assert!(report.problems[1].contains(HASH));
+    let stored_size: String = db
+        .query_row("SELECT bytes FROM blob WHERE hash = ?1", [HASH], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored_size, "unknown");
+    assert_eq!(
+        fs::read(dir.path().join("blobs/2c/f2").join(HASH)).unwrap(),
+        b"hello"
+    );
 }
 
 #[test]

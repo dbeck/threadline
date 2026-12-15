@@ -3,12 +3,15 @@
 mod blobs;
 mod lock;
 mod schema;
+mod verify;
+
+pub use verify::{VerificationReport, verify};
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, Row, params};
 
 pub struct Store {
     root: PathBuf,
@@ -80,20 +83,22 @@ impl Store {
     }
 
     fn indexed_size(&self, hash: &str, relative: &str) -> Result<Option<i64>> {
-        let row: Option<(i64, String, String)> = self
+        let mut statement = self
             .db
-            .query_row(
-                "SELECT bytes, codec, path FROM blob WHERE hash = ?1",
-                [hash],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((size, codec, path)) = row else {
-            return Ok(None);
-        };
-        ensure!(path == relative, "path mismatch in blob index for {hash}");
-        ensure!(codec == "none", "unsupported codec {codec} for blob {hash}");
-        ensure!(size >= 0, "negative size in blob index for {hash}");
-        Ok(Some(size))
+            .prepare("SELECT bytes, codec, path FROM blob WHERE hash = ?1")?;
+        let mut rows = statement.query([hash])?;
+        rows.next()?
+            .map(|row| checked_size(row, relative))
+            .transpose()
     }
+}
+
+fn checked_size(row: &Row<'_>, relative: &str) -> Result<i64> {
+    let size: i64 = row.get("bytes")?;
+    let codec: String = row.get("codec")?;
+    let path: String = row.get("path")?;
+    ensure!(path == relative, "path mismatch in blob index");
+    ensure!(codec == "none", "unsupported blob codec {codec:?}");
+    ensure!(size >= 0, "negative size in blob index");
+    Ok(size)
 }
