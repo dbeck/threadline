@@ -1,0 +1,9 @@
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE blob (
+  hash  TEXT PRIMARY KEY,
+  kind  TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  codec TEXT NOT NULL DEFAULT 'none',
+  path  TEXT NOT NULL
+);

@@ -1,0 +1,207 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use rusqlite::Connection;
+use tempfile::tempdir;
+use threadline_store::Store;
+
+const HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+fn index(root: &Path) -> Connection {
+    Connection::open(root.join("store.db")).unwrap()
+}
+
+fn count_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() { count_files(&path) } else { 1 }
+        })
+        .sum()
+}
+
+#[test]
+fn duplicate_bytes_keep_one_file_and_the_first_kind() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let store = Store::open(root).unwrap();
+    assert_eq!(store.put("text", b"hello").unwrap(), HASH);
+    assert_eq!(store.put("tool_output", b"hello").unwrap(), HASH);
+    drop(store);
+
+    let db = index(root);
+    let row: (String, String, i64, String, String) = db
+        .query_row("SELECT hash, kind, bytes, codec, path FROM blob", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            HASH.into(),
+            "text".into(),
+            5,
+            "none".into(),
+            format!("2c/f2/{HASH}")
+        )
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM blob", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(count_files(&root.join("blobs")), 1);
+    assert_eq!(count_files(&root.join("tmp")), 0);
+    assert_eq!(
+        fs::read(root.join("blobs/2c/f2").join(HASH)).unwrap(),
+        b"hello"
+    );
+    assert_eq!(Store::open(root).unwrap().get(HASH).unwrap(), b"hello");
+}
+
+#[test]
+fn empty_and_binary_content_round_trip() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let empty = store.put("empty", &[]).unwrap();
+    let binary = store.put("body", &[0xff, 0, 0x80]).unwrap();
+    assert_ne!(empty, binary);
+    assert_eq!(store.get(&empty).unwrap(), b"");
+    assert_eq!(store.get(&binary).unwrap(), [0xff, 0, 0x80]);
+}
+
+#[test]
+fn only_registered_lowercase_digests_can_be_read() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    for invalid in [
+        "",
+        "abc",
+        &HASH.to_uppercase(),
+        &"é".repeat(32),
+        &"/".repeat(64),
+    ] {
+        assert!(
+            store
+                .get(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("lowercase SHA-256")
+        );
+    }
+    store.put("text", b"hello").unwrap();
+    index(dir.path()).execute("DELETE FROM blob", []).unwrap();
+    assert!(
+        store
+            .get(HASH)
+            .unwrap_err()
+            .to_string()
+            .contains("unregistered")
+    );
+}
+
+#[test]
+fn damaged_or_missing_files_fail_reads_and_duplicate_puts() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.put("text", b"hello").unwrap();
+    let file = dir.path().join("blobs/2c/f2").join(HASH);
+    fs::write(&file, b"HELLO").unwrap();
+    assert!(
+        store
+            .get(HASH)
+            .unwrap_err()
+            .to_string()
+            .contains("hash mismatch")
+    );
+    assert!(store.put("text", b"hello").is_err());
+    fs::remove_file(&file).unwrap();
+    assert!(store.get(HASH).is_err());
+    assert!(store.put("text", b"hello").is_err());
+}
+
+#[test]
+fn inconsistent_index_entries_fail_reads_and_duplicate_puts() {
+    for change in [
+        "bytes = 4",
+        "bytes = -1",
+        "codec = 'other'",
+        "path = 'unrelated'",
+    ] {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.put("text", b"hello").unwrap();
+        index(dir.path())
+            .execute(&format!("UPDATE blob SET {change}"), [])
+            .unwrap();
+        assert!(store.get(HASH).is_err(), "{change}");
+        assert!(store.put("text", b"hello").is_err(), "{change}");
+    }
+}
+
+#[test]
+fn a_failed_registration_can_be_retried_after_reopening() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = index(dir.path());
+    db.execute_batch("CREATE TRIGGER stop_insert BEFORE INSERT ON blob BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").unwrap();
+    assert!(store.put("text", b"hello").is_err());
+    assert!(store.get(HASH).is_err());
+    assert_eq!(
+        fs::read(dir.path().join("blobs/2c/f2").join(HASH)).unwrap(),
+        b"hello"
+    );
+    drop(store);
+    db.execute_batch("DROP TRIGGER stop_insert").unwrap();
+    drop(db);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(reopened.put("text", b"hello").unwrap(), HASH);
+    assert_eq!(reopened.get(HASH).unwrap(), b"hello");
+}
+
+#[test]
+fn unsupported_databases_are_left_intact() {
+    for ddl in [
+        "CREATE TABLE unrelated(x INTEGER)",
+        "CREATE TABLE meta(key TEXT, value TEXT); INSERT INTO meta VALUES ('schema_version', '9')",
+    ] {
+        let dir = tempdir().unwrap();
+        index(dir.path()).execute_batch(ddl).unwrap();
+        let path = dir.path().join("store.db");
+        let before = fs::read(&path).unwrap();
+        assert!(Store::open(dir.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let lock = dir.path().join("writer.lock");
+        fs::write(&lock, "previous writer").unwrap();
+        assert!(Store::open(dir.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_to_string(lock).unwrap(), "previous writer");
+    }
+}
+
+#[test]
+fn a_second_process_cannot_open_the_store_for_writing() {
+    const CHILD_ROOT: &str = "THREADLINE_TEST_LOCKED_STORE";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let error = Store::open(root).err().expect("writer lock must be held");
+        assert!(error.to_string().contains("another writer holds"));
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_second_process_cannot_open_the_store_for_writing",
+        ])
+        .env(CHILD_ROOT, dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    drop(store);
+    assert!(Store::open(dir.path()).is_ok());
+}
