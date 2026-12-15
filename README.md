@@ -1,46 +1,12 @@
-# Threadline storage
+# Threadline
 
-`threadline-store` is a Rust library for storing bytes in a Threadline capture
-directory and reading them back by SHA-256. SQLite is bundled with the crate.
+The [`threadline-store` crate](crates/store/README.md) stores capture data
+and retrieves it by SHA-256. Its README includes a runnable example and
+describes the on-disk format.
 
-```rust
-use threadline_store::Store;
-
-fn main() -> anyhow::Result<()> {
-    let store = Store::open("capture")?;
-    let hash = store.put("text", b"hello")?;
-    assert_eq!(store.get(&hash)?, b"hello");
-    Ok(())
-}
-```
-
-A `Store` holds the exclusive `writer.lock` until the handle is dropped.
-`put` returns the lowercase hex digest of the exact bytes. Identical bytes
-share one file and keep their first recorded kind. `get` checks the index
-entry, byte count, and digest before returning the bytes.
-
-## Run the example
-
-With Rust 1.89 or later and a C compiler, run these commands from the checkout.
-The example writes the same bytes twice, reopens the store, and prints
-`2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824`.
+Build and test the workspace with Rust 1.89 or later and a C compiler.
 
 ```sh
-cargo build --locked
-cargo test --locked
-store_dir=$(mktemp -d)
-cargo run --locked --example round_trip -- "$store_dir"
+cargo build --workspace --locked
+cargo test --workspace --locked
 ```
-
-## Disk layout
-
-`store.db` contains the schema version and blob index. A blob with a hash
-beginning in `2cf2` lives at `blobs/2c/f2/<hash>`. The index records the
-path relative to `blobs/`, the kind, byte count, and codec (`none`).
-The schema also defines the event log and conversation tables used by
-Threadline capture tools.
-
-The writer places a complete file under `tmp/`, then publishes it at its hash
-path before inserting the index row. If registration fails, repeating the put
-verifies the existing file and registers it. A damaged file or inconsistent
-index entry produces an error.
