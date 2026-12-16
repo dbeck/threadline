@@ -52,10 +52,13 @@ enum TurnCommand {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..))]
         limit: i64,
     },
-    /// List all steps in the turn containing a referenced step.
+    /// List all steps in a turn selected by ID or by a step reference.
+    #[command(group(clap::ArgGroup::new("selector").required(true).args(["turn_id", "from_step"])))]
     Steps {
         #[arg(long, value_name = "REFERENCE")]
-        from_step: String,
+        from_step: Option<String>,
+        #[arg(long, value_name = "ID")]
+        turn_id: Option<String>,
     },
 }
 
@@ -103,8 +106,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             stdout.flush()?;
         }
-        Command::Turn(TurnCommand::Steps { from_step }) => {
-            let turn = threadline_store::turn_steps_from_step(cli.store, &from_step)?;
+        Command::Turn(TurnCommand::Steps { turn_id, from_step }) => {
+            let turn = match (turn_id, from_step) {
+                (Some(id), None) => threadline_store::turn_steps_by_id(cli.store, &id)?,
+                (None, Some(reference)) => {
+                    threadline_store::turn_steps_from_step(cli.store, &reference)?
+                }
+                _ => unreachable!("clap requires exactly one turn selector"),
+            };
             let mut stdout = io::stdout().lock();
             for step in turn.steps {
                 let seq = step.seq.map(|n| n.to_string());

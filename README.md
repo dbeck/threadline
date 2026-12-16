@@ -90,3 +90,15 @@ to N matches, where N is a positive integer.
 
 An empty turn table or a filter with no matches produces empty output. A
 capture missing the turn table produces an error.
+
+Copy the full turn ID from the first field to read that turn's steps. To read
+an answer, pass the content reference from its prose row to `step content`.
+For example, the following commands open a listed turn and read its answer.
+
+```sh
+target/debug/threadline --store ./capture turn steps --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06
+target/debug/threadline --store ./capture step content '$Prose:00000000-0884-7b36-881d-d48af16858ed:a7c9985d46ca5719357525cc365641e45d6882fb66949d4c08989883f8148c8b'
+```
+
+A recorded turn with zero steps succeeds with empty output. An unknown turn ID
+produces an error and exits with code 1.
