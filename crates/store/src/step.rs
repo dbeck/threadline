@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use rusqlite::OptionalExtension;
 
 use crate::{blobs, checked_size, schema};
 
@@ -17,27 +18,40 @@ pub fn list_step_references(root: impl AsRef<Path>) -> Result<Vec<String>> {
         let kind: String = row.get(0)?;
         let id: String = row.get(1)?;
         let hash: String = row.get(2)?;
-        for field in [&kind, &id] {
-            ensure!(
-                !field.is_empty() && !field.contains(':') && !field.contains(char::is_control),
-                "invalid step reference field {field:?}"
-            );
-        }
-        blobs::validate_hash(&hash)
-            .with_context(|| format!("invalid content hash for step {id}"))?;
-        references.push(format!("${kind}:{id}:{hash}"));
+        validate_step_fields(&kind, &id)?;
+        references.push(format_reference(&kind, &id, &hash)?);
     }
     Ok(references)
 }
 
-pub fn read_step_content(root: impl AsRef<Path>, reference: &str) -> Result<Vec<u8>> {
+fn validate_step_fields(kind: &str, id: &str) -> Result<()> {
+    for field in [kind, id] {
+        ensure!(
+            !field.is_empty() && !field.contains(':') && !field.contains(char::is_control),
+            "invalid step reference field {field:?}"
+        );
+    }
+    Ok(())
+}
+
+fn format_reference(kind: &str, id: &str, hash: &str) -> Result<String> {
+    blobs::validate_hash(hash).with_context(|| format!("invalid content hash for step {id}"))?;
+    Ok(format!("${kind}:{id}:{hash}"))
+}
+
+fn parse_reference(reference: &str) -> Result<(&str, &str, &str)> {
     const FORMAT: &str = "expected a step reference of the form $kind:id:hash";
     let (kind, rest) = reference
         .strip_prefix('$')
         .and_then(|text| text.split_once(':'))
         .context(FORMAT)?;
     let (id, hash) = rest.split_once(':').context(FORMAT)?;
-    ensure!(!kind.is_empty() && !id.is_empty(), "{FORMAT}");
+    validate_step_fields(kind, id)?;
+    Ok((kind, id, hash))
+}
+
+pub fn read_step_content(root: impl AsRef<Path>, reference: &str) -> Result<Vec<u8>> {
+    let (kind, id, hash) = parse_reference(reference)?;
     let relative = blobs::relative_path(hash)?;
 
     let root = root.as_ref();
@@ -52,4 +66,58 @@ pub fn read_step_content(root: impl AsRef<Path>, reference: &str) -> Result<Vec<
         .with_context(|| format!("no indexed content matches {reference}"))?;
     let size = checked_size(row, &relative).with_context(|| format!("blob {hash}"))?;
     blobs::read(&root.join("blobs").join(relative), hash, size)
+}
+
+#[derive(Debug)]
+pub struct TurnSteps {
+    pub turn_id: String,
+    pub steps: Vec<TurnStep>,
+}
+
+#[derive(Debug)]
+pub struct TurnStep {
+    pub step_id: String,
+    pub seq: Option<i64>,
+    pub kind: String,
+    pub content_reference: Option<String>,
+}
+
+pub fn turn_steps_from_step(root: impl AsRef<Path>, reference: &str) -> Result<TurnSteps> {
+    let (kind, id, hash) = parse_reference(reference)?;
+    blobs::validate_hash(hash)?;
+    let mut db = schema::open_read_only(&root.as_ref().join("store.db"))?;
+    let tx = db.transaction()?;
+    let turn_id = tx
+        .query_row(
+            "SELECT turn_id FROM step WHERE step_id = ?1 AND kind = ?2 AND content_hash = ?3",
+            [id, kind, hash],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .with_context(|| format!("no recorded step matches {reference}"))?
+        .with_context(|| format!("step {id} has no recorded turn"))?;
+
+    let mut statement = tx.prepare(
+        "SELECT seq, kind, step_id, content_hash FROM step WHERE turn_id = ?1
+         ORDER BY seq ASC NULLS LAST, step_id ASC",
+    )?;
+    let mut rows = statement.query([&turn_id])?;
+    let mut steps = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(1)?;
+        let step_id: String = row.get(2)?;
+        let hash: Option<String> = row.get(3)?;
+        validate_step_fields(&kind, &step_id)?;
+        let content_reference = hash
+            .as_deref()
+            .map(|hash| format_reference(&kind, &step_id, hash))
+            .transpose()?;
+        steps.push(TurnStep {
+            step_id,
+            seq: row.get(0)?,
+            kind,
+            content_reference,
+        });
+    }
+    Ok(TurnSteps { turn_id, steps })
 }

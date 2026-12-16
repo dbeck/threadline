@@ -53,3 +53,21 @@ empty, prints the error on stderr, and exits with code 1. Usage errors exit
 with code 2. New stores start with an empty step table. Putting a blob stores
 its bytes without recording a step. SQLite may create `store.db-wal` and `store.db-shm`
 when a reader opens a database configured for write-ahead logging.
+
+## Follow a step back to its turn
+
+Pass a reference from `step list` to `turn steps` to see the question, tool
+activity, and other occurrences recorded in the same turn.
+
+```sh
+target/debug/threadline --store ./capture turn steps --from-step '$Prose:00000000-0000-7000-8000-000000000007:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+```
+
+Each line contains the sequence number, step kind, and content reference,
+separated by tabs. A dash means the sequence or content reference is missing.
+Steps appear in sequence order, with ties ordered by step ID and unnumbered
+steps last. To read a tool result, copy its third field into `step content`.
+
+```sh
+target/debug/threadline --store ./capture step content '$ToolResult:00000000-0000-7000-8000-000000000006:a12b7cb43c9d9134b5bb1b35e9096b66775d9e92e7611d1cc92b02edd6782a87'
+```

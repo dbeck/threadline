@@ -6,7 +6,9 @@ mod schema;
 mod step;
 mod verify;
 
-pub use step::{list_step_references, read_step_content};
+pub use step::{
+    TurnStep, TurnSteps, list_step_references, read_step_content, turn_steps_from_step,
+};
 pub use verify::{VerificationReport, verify};
 
 use std::fs::{self, File};

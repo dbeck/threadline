@@ -20,6 +20,8 @@ enum Command {
     Store(StoreCommand),
     #[command(subcommand)]
     Step(StepCommand),
+    #[command(subcommand)]
+    Turn(TurnCommand),
 }
 
 #[derive(Subcommand)]
@@ -34,6 +36,15 @@ enum StepCommand {
     List,
     /// Write the verified bytes of a referenced step to stdout.
     Content { reference: String },
+}
+
+#[derive(Subcommand)]
+enum TurnCommand {
+    /// List all steps in the turn containing a referenced step.
+    Steps {
+        #[arg(long, value_name = "REFERENCE")]
+        from_step: String,
+    },
 }
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
@@ -61,6 +72,21 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let bytes = threadline_store::read_step_content(cli.store, &reference)?;
             let mut stdout = io::stdout().lock();
             stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+        Command::Turn(TurnCommand::Steps { from_step }) => {
+            let turn = threadline_store::turn_steps_from_step(cli.store, &from_step)?;
+            let mut stdout = io::stdout().lock();
+            for step in turn.steps {
+                let seq = step.seq.map(|n| n.to_string());
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}",
+                    seq.as_deref().unwrap_or("-"),
+                    step.kind,
+                    step.content_reference.as_deref().unwrap_or("-")
+                )?;
+            }
             stdout.flush()?;
         }
     }

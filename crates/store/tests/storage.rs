@@ -240,3 +240,27 @@ fn a_second_process_cannot_open_the_store_for_writing() {
     drop(store);
     assert!(Store::open(dir.path()).is_ok());
 }
+
+#[test]
+fn a_new_store_indexes_steps_by_turn_and_sequence() {
+    let dir = tempdir().unwrap();
+    let _store = Store::open(dir.path()).unwrap();
+    let db = index(dir.path());
+    let (unique, partial): (bool, bool) = db
+        .query_row(
+            "SELECT \"unique\", partial FROM pragma_index_list('step') WHERE name = 'step_by_turn'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(!unique && !partial);
+    let mut statement = db
+        .prepare("SELECT name FROM pragma_index_info('step_by_turn') ORDER BY seqno")
+        .unwrap();
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(columns, ["turn_id", "seq"]);
+}

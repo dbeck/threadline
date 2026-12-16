@@ -45,3 +45,4 @@ CREATE TABLE step (
   provider_receive_time  TEXT,
   provenance             TEXT NOT NULL
 );
+CREATE INDEX step_by_turn ON step(turn_id, seq);
