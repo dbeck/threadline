@@ -102,3 +102,25 @@ target/debug/threadline --store ./capture step content '$Prose:00000000-0884-7b3
 
 A recorded turn with zero steps succeeds with empty output. An unknown turn ID
 produces an error and exits with code 1.
+
+## Inspect a turn's opening context
+
+A turn can open with a question, tool call, or tool result recalled from an
+earlier turn. Copy the full turn ID from `turn list` to see those occurrences
+in their recorded order.
+
+```sh
+target/debug/threadline --store ./capture turn list --kind work --status completed
+target/debug/threadline --store ./capture turn context --turn-id 00000000-044c-702f-a1a9-5b801bd3dd06
+```
+
+Each line gives the position, step kind, target step reference, and provenance,
+separated by tabs. The provenance `recalled` applies to the entry in the opening
+context. Copy the third field to read the original step's verified bytes.
+
+```sh
+target/debug/threadline --store ./capture step content '$ToolResult:00000000-044c-7a7d-bb6c-c74924dc0c42:df48d6b24845514f1fcb2584e684ab76350cba1416c45122b728a33348162962'
+```
+
+An opening context with zero entries succeeds with empty output. An unknown
+turn ID or a turn missing its opening context exits with code 1 and a diagnostic.

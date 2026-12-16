@@ -241,49 +241,12 @@ fn a_second_process_cannot_open_the_store_for_writing() {
     assert!(Store::open(dir.path()).is_ok());
 }
 
-#[test]
-fn a_new_store_indexes_steps_by_turn_and_sequence() {
-    let dir = tempdir().unwrap();
-    let _store = Store::open(dir.path()).unwrap();
-    let db = index(dir.path());
-    let (unique, partial): (bool, bool) = db
-        .query_row(
-            "SELECT \"unique\", partial FROM pragma_index_list('step') WHERE name = 'step_by_turn'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert!(!unique && !partial);
-    let mut statement = db
-        .prepare("SELECT name FROM pragma_index_info('step_by_turn') ORDER BY seqno")
-        .unwrap();
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(columns, ["turn_id", "seq"]);
-}
-
-#[test]
-fn a_new_store_has_the_turn_table_and_session_index() {
-    let dir = tempdir().unwrap();
-    let _store = Store::open(dir.path()).unwrap();
-    let db = index(dir.path());
+fn assert_table_columns(db: &Connection, table: &str, expected: &[(&str, &str, bool, bool)]) {
     let mut columns = db
-        .prepare("SELECT name, type, [notnull], pk FROM pragma_table_info('turn') ORDER BY cid")
+        .prepare("SELECT name, type, [notnull], pk FROM pragma_table_info(?1) ORDER BY cid")
         .unwrap();
-    let mut rows = columns.query([]).unwrap();
-    for (name, sql_type, required, primary) in [
-        ("turn_id", "TEXT", false, true),
-        ("session_id", "TEXT", true, false),
-        ("seq", "INTEGER", true, false),
-        ("kind", "TEXT", true, false),
-        ("status", "TEXT", true, false),
-        ("end_reason", "TEXT", false, false),
-        ("started_ts_us", "INTEGER", true, false),
-        ("ended_ts_us", "INTEGER", false, false),
-    ] {
+    let mut rows = columns.query([table]).unwrap();
+    for &(name, sql_type, required, primary) in expected {
         let row = rows.next().unwrap().expect(name);
         assert_eq!(row.get::<_, String>(0).unwrap(), name);
         assert_eq!(row.get::<_, String>(1).unwrap(), sql_type, "{name}");
@@ -291,19 +254,80 @@ fn a_new_store_has_the_turn_table_and_session_index() {
         assert_eq!(row.get::<_, bool>(3).unwrap(), primary, "{name}");
     }
     assert!(rows.next().unwrap().is_none());
+}
 
-    let (unique, partial): (bool, bool) = db.query_row(
-        "SELECT [unique], partial FROM pragma_index_list('turn') WHERE name = 'turn_by_session'",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
-    assert!(!unique && !partial);
-    let mut index_columns = db
-        .prepare("SELECT name FROM pragma_index_info('turn_by_session') ORDER BY seqno")
+fn assert_lookup_index(db: &Connection, table: &str, name: &str, expected: &[&str]) {
+    let (unique, partial): (bool, bool) = db
+        .query_row(
+            "SELECT [unique], partial FROM pragma_index_list(?1) WHERE name = ?2",
+            [table, name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
-    let names = index_columns
-        .query_map([], |row| row.get::<_, String>(0))
+    assert!(!unique && !partial);
+    let mut statement = db
+        .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+        .unwrap();
+    let columns = statement
+        .query_map([name], |row| row.get::<_, String>(0))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(names, ["session_id", "seq"]);
+    assert_eq!(columns, expected);
+}
+
+#[test]
+fn a_new_store_indexes_steps_by_turn_and_sequence() {
+    let dir = tempdir().unwrap();
+    let _store = Store::open(dir.path()).unwrap();
+    let db = index(dir.path());
+    assert_lookup_index(&db, "step", "step_by_turn", &["turn_id", "seq"]);
+}
+
+#[test]
+fn a_new_store_has_the_turn_table_and_session_index() {
+    let dir = tempdir().unwrap();
+    let _store = Store::open(dir.path()).unwrap();
+    let db = index(dir.path());
+    assert_table_columns(
+        &db,
+        "turn",
+        &[
+            ("turn_id", "TEXT", false, true),
+            ("session_id", "TEXT", true, false),
+            ("seq", "INTEGER", true, false),
+            ("kind", "TEXT", true, false),
+            ("status", "TEXT", true, false),
+            ("end_reason", "TEXT", false, false),
+            ("started_ts_us", "INTEGER", true, false),
+            ("ended_ts_us", "INTEGER", false, false),
+        ],
+    );
+    assert_lookup_index(&db, "turn", "turn_by_session", &["session_id", "seq"]);
+}
+
+#[test]
+fn a_new_store_indexes_context_entries_by_owner_and_position() {
+    let dir = tempdir().unwrap();
+    let _store = Store::open(dir.path()).unwrap();
+    let db = index(dir.path());
+    assert_table_columns(
+        &db,
+        "context_entry",
+        &[
+            ("context_entry_id", "TEXT", false, true),
+            ("step_id", "TEXT", true, false),
+            ("position", "INTEGER", true, false),
+            ("kind", "TEXT", true, false),
+            ("target_id", "TEXT", true, false),
+            ("content_hash", "TEXT", true, false),
+            ("provenance", "TEXT", true, false),
+        ],
+    );
+    assert_lookup_index(
+        &db,
+        "context_entry",
+        "context_by_step",
+        &["step_id", "position"],
+    );
 }

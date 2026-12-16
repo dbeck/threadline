@@ -1,12 +1,14 @@
 //! Store bytes in a Threadline capture and retrieve them by SHA-256.
 
 mod blobs;
+mod context;
 mod lock;
 mod schema;
 mod step;
 mod turn;
 mod verify;
 
+pub use context::{ContextEntry, TurnContext, turn_context_by_id};
 pub use step::{
     TurnStep, TurnSteps, list_step_references, read_step_content, turn_steps_by_id,
     turn_steps_from_step,

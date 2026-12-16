@@ -39,6 +39,8 @@ New stores also have a `step` table. Each row identifies a recorded occurrence
 and can reference its content by hash. Use `read_step_content(root, reference)` to read the
 verified bytes for one recorded step. The `turn` table records each turn’s owning
 session, sequence, kind, status, and timing. `list_turns` reads these rows across sessions.
+The `context_entry` table links an opening context step to the occurrences it recalls.
+`turn_context_by_id` returns those entries in position order with their target references.
 
 The writer places a complete file under `tmp/`, then publishes it at its hash
 path before inserting the index row. If registration fails, repeating the put

@@ -58,3 +58,14 @@ CREATE TABLE step (
   provenance             TEXT NOT NULL
 );
 CREATE INDEX step_by_turn ON step(turn_id, seq);
+
+CREATE TABLE context_entry (
+  context_entry_id TEXT PRIMARY KEY,
+  step_id          TEXT NOT NULL,
+  position         INTEGER NOT NULL,
+  kind             TEXT NOT NULL,
+  target_id        TEXT NOT NULL,
+  content_hash     TEXT NOT NULL,
+  provenance       TEXT NOT NULL
+);
+CREATE INDEX context_by_step ON context_entry(step_id, position);

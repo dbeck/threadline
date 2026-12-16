@@ -24,7 +24,7 @@ pub fn list_step_references(root: impl AsRef<Path>) -> Result<Vec<String>> {
     Ok(references)
 }
 
-fn validate_step_fields(kind: &str, id: &str) -> Result<()> {
+pub(super) fn validate_step_fields(kind: &str, id: &str) -> Result<()> {
     for field in [kind, id] {
         ensure!(
             !field.is_empty() && !field.contains(':') && !field.contains(char::is_control),
@@ -34,7 +34,7 @@ fn validate_step_fields(kind: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn format_reference(kind: &str, id: &str, hash: &str) -> Result<String> {
+pub(super) fn format_reference(kind: &str, id: &str, hash: &str) -> Result<String> {
     blobs::validate_hash(hash).with_context(|| format!("invalid content hash for step {id}"))?;
     Ok(format!("${kind}:{id}:{hash}"))
 }
@@ -100,18 +100,23 @@ pub fn turn_steps_from_step(root: impl AsRef<Path>, reference: &str) -> Result<T
     read_turn_steps(&tx, turn_id)
 }
 
-pub fn turn_steps_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<TurnSteps> {
+pub(super) fn validate_id(id: &str, label: &str) -> Result<()> {
     ensure!(
-        !turn_id.is_empty() && !turn_id.contains(char::is_control),
-        "invalid turn ID {turn_id:?}"
+        !id.is_empty() && !id.contains(char::is_control),
+        "invalid {label} {id:?}"
     );
+    Ok(())
+}
+
+pub fn turn_steps_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<TurnSteps> {
+    validate_id(turn_id, "turn ID")?;
     let mut db = schema::open_read_only(&root.as_ref().join("store.db"))?;
     let tx = db.transaction()?;
     let turn_id = recorded_turn_id(&tx, turn_id)?;
     read_turn_steps(&tx, turn_id)
 }
 
-fn recorded_turn_id(tx: &Transaction<'_>, turn_id: &str) -> Result<String> {
+pub(super) fn recorded_turn_id(tx: &Transaction<'_>, turn_id: &str) -> Result<String> {
     tx.query_row(
         "SELECT turn_id FROM turn WHERE turn_id = ?1",
         [turn_id],

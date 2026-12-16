@@ -52,6 +52,11 @@ enum TurnCommand {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..))]
         limit: i64,
     },
+    /// List the earlier steps recalled when a turn opened.
+    Context {
+        #[arg(long, value_name = "ID")]
+        turn_id: String,
+    },
     /// List all steps in a turn selected by ID or by a step reference.
     #[command(group(clap::ArgGroup::new("selector").required(true).args(["turn_id", "from_step"])))]
     Steps {
@@ -102,6 +107,18 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     stdout,
                     "{}\t{}\t{}\t{}\t{}",
                     turn.turn_id, turn.session_id, turn.seq, turn.kind, turn.status
+                )?;
+            }
+            stdout.flush()?;
+        }
+        Command::Turn(TurnCommand::Context { turn_id }) => {
+            let context = threadline_store::turn_context_by_id(cli.store, &turn_id)?;
+            let mut stdout = io::stdout().lock();
+            for entry in context.entries {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}\t{}",
+                    entry.position, entry.kind, entry.content_reference, entry.provenance
                 )?;
             }
             stdout.flush()?;
