@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,6 +18,8 @@ struct Cli {
 enum Command {
     #[command(subcommand)]
     Store(StoreCommand),
+    #[command(subcommand)]
+    Step(StepCommand),
 }
 
 #[derive(Subcommand)]
@@ -25,22 +28,38 @@ enum StoreCommand {
     Verify,
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Store(StoreCommand::Verify) => threadline_store::verify(cli.store),
-    };
-    match result {
-        Ok(report) if report.problems.is_empty() => {
-            println!("Verified indexed blobs: {}", report.checked);
-            ExitCode::SUCCESS
-        }
-        Ok(report) => {
-            for problem in report.problems {
-                eprintln!("{problem}");
+#[derive(Subcommand)]
+enum StepCommand {
+    /// Write the verified bytes of a referenced step to stdout.
+    Content { reference: String },
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    match cli.command {
+        Command::Store(StoreCommand::Verify) => {
+            let report = threadline_store::verify(cli.store)?;
+            if report.problems.is_empty() {
+                println!("Verified indexed blobs: {}", report.checked);
+            } else {
+                for problem in report.problems {
+                    eprintln!("{problem}");
+                }
+                return Ok(ExitCode::FAILURE);
             }
-            ExitCode::FAILURE
         }
+        Command::Step(StepCommand::Content { reference }) => {
+            let bytes = threadline_store::read_step_content(cli.store, &reference)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("{error:#}");
             ExitCode::FAILURE

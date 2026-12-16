@@ -3,15 +3,17 @@
 mod blobs;
 mod lock;
 mod schema;
+mod step;
 mod verify;
 
+pub use step::read_step_content;
 pub use verify::{VerificationReport, verify};
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, Row, params};
+use rusqlite::{Connection, Row, params};
 
 pub struct Store {
     root: PathBuf,
@@ -29,8 +31,7 @@ impl Store {
         // Reject unrelated databases before creating or updating a writer lock.
         // schema::open rechecks the version under the lock.
         if path.try_exists()? {
-            let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            schema::check(&db)?;
+            schema::open_read_only(&path)?;
         }
         let lock = lock::acquire(&lock_path)?;
         let db = schema::open(&root)?;

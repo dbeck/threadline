@@ -6,8 +6,10 @@ rust-version = "1.89"
 description = "Command-line tools for Threadline captures"
 
 [dependencies]
+anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 threadline-store = { path = "../store" }
 
 [dev-dependencies]
+rusqlite = "0.43"
 tempfile = "3"

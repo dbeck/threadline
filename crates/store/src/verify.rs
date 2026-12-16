@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, Row};
+use rusqlite::Row;
 
 use crate::{blobs, checked_size, schema};
 
@@ -15,10 +15,7 @@ pub struct VerificationReport {
 /// accumulate in the report. A database error that interrupts the scan returns an error.
 pub fn verify(root: impl AsRef<Path>) -> Result<VerificationReport> {
     let root = root.as_ref();
-    let database = root.join("store.db");
-    let db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("open {}", database.display()))?;
-    schema::check(&db)?;
+    let db = schema::open_read_only(&root.join("store.db"))?;
     let directory = root.join("blobs");
     let mut statement = db.prepare("SELECT hash, bytes, codec, path FROM blob ORDER BY hash")?;
     let mut rows = statement.query([])?;

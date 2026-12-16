@@ -6,7 +6,14 @@ use tempfile::NamedTempFile;
 
 const VERSION: &str = "10";
 
-pub(crate) fn check(database: &Connection) -> Result<()> {
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open {}", path.display()))?;
+    check(&db)?;
+    Ok(db)
+}
+
+fn check(database: &Connection) -> Result<()> {
     let version: String = database
         .query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
