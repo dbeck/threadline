@@ -8,6 +8,18 @@ CREATE TABLE blob (
   path  TEXT NOT NULL
 );
 
+CREATE TABLE turn (
+  turn_id       TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL,
+  seq           INTEGER NOT NULL,
+  kind          TEXT NOT NULL,
+  status        TEXT NOT NULL,
+  end_reason    TEXT,
+  started_ts_us INTEGER NOT NULL,
+  ended_ts_us   INTEGER
+);
+CREATE INDEX turn_by_session ON turn(session_id, seq);
+
 CREATE TABLE step (
   step_id                TEXT PRIMARY KEY,
   turn_id                TEXT,

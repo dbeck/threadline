@@ -37,7 +37,8 @@ beginning in `2cf2` lives at `blobs/2c/f2/<hash>`. The index records the
 path relative to `blobs/`, the kind, byte count, and codec (`none`).
 New stores also have a `step` table. Each row identifies a recorded occurrence
 and can reference its content by hash. Use `read_step_content(root, reference)` to read the
-verified bytes for one recorded step.
+verified bytes for one recorded step. The `turn` table records each turn’s owning
+session, sequence, kind, status, and timing. `list_turns` reads these rows across sessions.
 
 The writer places a complete file under `tmp/`, then publishes it at its hash
 path before inserting the index row. If registration fails, repeating the put

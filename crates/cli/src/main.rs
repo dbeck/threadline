@@ -40,6 +40,18 @@ enum StepCommand {
 
 #[derive(Subcommand)]
 enum TurnCommand {
+    /// List recorded turns, newest first.
+    List {
+        /// Match the recorded turn kind.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Match the recorded lifecycle status.
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum number of matching turns.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+    },
     /// List all steps in the turn containing a referenced step.
     Steps {
         #[arg(long, value_name = "REFERENCE")]
@@ -72,6 +84,23 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let bytes = threadline_store::read_step_content(cli.store, &reference)?;
             let mut stdout = io::stdout().lock();
             stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+        Command::Turn(TurnCommand::List {
+            kind,
+            status,
+            limit,
+        }) => {
+            let turns =
+                threadline_store::list_turns(cli.store, kind.as_deref(), status.as_deref(), limit)?;
+            let mut stdout = io::stdout().lock();
+            for turn in turns {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}\t{}\t{}",
+                    turn.turn_id, turn.session_id, turn.seq, turn.kind, turn.status
+                )?;
+            }
             stdout.flush()?;
         }
         Command::Turn(TurnCommand::Steps { from_step }) => {

@@ -264,3 +264,46 @@ fn a_new_store_indexes_steps_by_turn_and_sequence() {
         .unwrap();
     assert_eq!(columns, ["turn_id", "seq"]);
 }
+
+#[test]
+fn a_new_store_has_the_turn_table_and_session_index() {
+    let dir = tempdir().unwrap();
+    let _store = Store::open(dir.path()).unwrap();
+    let db = index(dir.path());
+    let mut columns = db
+        .prepare("SELECT name, type, [notnull], pk FROM pragma_table_info('turn') ORDER BY cid")
+        .unwrap();
+    let mut rows = columns.query([]).unwrap();
+    for (name, sql_type, required, primary) in [
+        ("turn_id", "TEXT", false, true),
+        ("session_id", "TEXT", true, false),
+        ("seq", "INTEGER", true, false),
+        ("kind", "TEXT", true, false),
+        ("status", "TEXT", true, false),
+        ("end_reason", "TEXT", false, false),
+        ("started_ts_us", "INTEGER", true, false),
+        ("ended_ts_us", "INTEGER", false, false),
+    ] {
+        let row = rows.next().unwrap().expect(name);
+        assert_eq!(row.get::<_, String>(0).unwrap(), name);
+        assert_eq!(row.get::<_, String>(1).unwrap(), sql_type, "{name}");
+        assert_eq!(row.get::<_, bool>(2).unwrap(), required, "{name}");
+        assert_eq!(row.get::<_, bool>(3).unwrap(), primary, "{name}");
+    }
+    assert!(rows.next().unwrap().is_none());
+
+    let (unique, partial): (bool, bool) = db.query_row(
+        "SELECT [unique], partial FROM pragma_index_list('turn') WHERE name = 'turn_by_session'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert!(!unique && !partial);
+    let mut index_columns = db
+        .prepare("SELECT name FROM pragma_index_info('turn_by_session') ORDER BY seqno")
+        .unwrap();
+    let names = index_columns
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(names, ["session_id", "seq"]);
+}

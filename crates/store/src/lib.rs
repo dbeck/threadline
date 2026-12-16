@@ -4,11 +4,13 @@ mod blobs;
 mod lock;
 mod schema;
 mod step;
+mod turn;
 mod verify;
 
 pub use step::{
     TurnStep, TurnSteps, list_step_references, read_step_content, turn_steps_from_step,
 };
+pub use turn::{TurnSummary, list_turns};
 pub use verify::{VerificationReport, verify};
 
 use std::fs::{self, File};

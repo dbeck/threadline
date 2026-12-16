@@ -71,3 +71,22 @@ steps last. To read a tool result, copy its third field into `step content`.
 ```sh
 target/debug/threadline --store ./capture step content '$ToolResult:00000000-0000-7000-8000-000000000006:a12b7cb43c9d9134b5bb1b35e9096b66775d9e92e7611d1cc92b02edd6782a87'
 ```
+
+## List recorded turns
+
+List the 20 most recently started turns across sessions. The second command
+selects turns in which the model finished responding to the human's main task.
+
+```sh
+target/debug/threadline --store ./capture turn list
+target/debug/threadline --store ./capture turn list --kind work --status completed
+```
+
+Each row gives the full turn ID, owning session ID, sequence number within
+that session, turn kind, and lifecycle status, separated by tabs. Turns
+with the same start time appear in ascending turn ID order. Both filters match
+stored text exactly and apply before the limit. Use `--limit N` to request up
+to N matches, where N is a positive integer.
+
+An empty turn table or a filter with no matches produces empty output. A
+capture missing the turn table produces an error.
