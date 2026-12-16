@@ -31,9 +31,16 @@ codec, size, and SHA-256 digest. The check covers files listed in the blob index
 
 ## Read the content of a step
 
-If your capture contains a `step` table, you can extract the bytes for a
-specific occurrence. Supply the reference from the capture, including its
-kind, step ID, and SHA-256 digest. Single quotes preserve the dollar sign.
+List up to 20 steps with a content hash, newest first. Each line identifies
+one occurrence. Steps with the same timestamp are ordered by step ID, and
+steps with unknown timestamps come last.
+
+```sh
+target/debug/threadline --store ./capture step list
+```
+
+Copy one reference into `step content` to extract its verified bytes. Single
+quotes preserve the dollar sign.
 
 ```sh
 target/debug/threadline --store ./capture step content '$Prose:00000000-044c-7de3-a903-022c8be51523:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'

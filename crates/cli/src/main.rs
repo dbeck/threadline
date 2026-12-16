@@ -30,6 +30,8 @@ enum StoreCommand {
 
 #[derive(Subcommand)]
 enum StepCommand {
+    /// List references for the 20 most recent steps with content hashes.
+    List,
     /// Write the verified bytes of a referenced step to stdout.
     Content { reference: String },
 }
@@ -46,6 +48,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        Command::Step(StepCommand::List) => {
+            let references = threadline_store::list_step_references(cli.store)?;
+            let mut stdout = io::stdout().lock();
+            for reference in references {
+                writeln!(stdout, "{reference}")?;
+            }
+            stdout.flush()?;
         }
         Command::Step(StepCommand::Content { reference }) => {
             let bytes = threadline_store::read_step_content(cli.store, &reference)?;

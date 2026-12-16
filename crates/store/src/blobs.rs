@@ -15,7 +15,7 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
     hex
 }
 
-pub(crate) fn relative_path(hash: &str) -> Result<String> {
+pub(crate) fn validate_hash(hash: &str) -> Result<()> {
     ensure!(
         hash.len() == 64
             && hash
@@ -23,6 +23,11 @@ pub(crate) fn relative_path(hash: &str) -> Result<String> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "expected a lowercase SHA-256 digest"
     );
+    Ok(())
+}
+
+pub(crate) fn relative_path(hash: &str) -> Result<String> {
+    validate_hash(hash)?;
     Ok(format!("{}/{}/{}", &hash[..2], &hash[2..4], hash))
 }
 

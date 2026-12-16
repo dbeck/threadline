@@ -4,6 +4,32 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{blobs, checked_size, schema};
 
+pub fn list_step_references(root: impl AsRef<Path>) -> Result<Vec<String>> {
+    let db = schema::open_read_only(&root.as_ref().join("store.db"))?;
+    let mut statement = db.prepare(
+        "SELECT kind, step_id, content_hash FROM step
+         WHERE content_hash IS NOT NULL
+         ORDER BY ts_us DESC NULLS LAST, step_id ASC LIMIT 20",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut references = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let id: String = row.get(1)?;
+        let hash: String = row.get(2)?;
+        for field in [&kind, &id] {
+            ensure!(
+                !field.is_empty() && !field.contains(':') && !field.contains(char::is_control),
+                "invalid step reference field {field:?}"
+            );
+        }
+        blobs::validate_hash(&hash)
+            .with_context(|| format!("invalid content hash for step {id}"))?;
+        references.push(format!("${kind}:{id}:{hash}"));
+    }
+    Ok(references)
+}
+
 pub fn read_step_content(root: impl AsRef<Path>, reference: &str) -> Result<Vec<u8>> {
     const FORMAT: &str = "expected a step reference of the form $kind:id:hash";
     let (kind, rest) = reference
