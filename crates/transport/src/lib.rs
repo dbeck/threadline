@@ -1,3 +1,5 @@
+pub mod events;
+mod exchange;
 mod forward;
 mod upstream;
 
@@ -6,7 +8,9 @@ pub use upstream::Upstream;
 use std::future::Future;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
+use events::{Failure, TransportEvents};
+use exchange::ConnectionEvents;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -22,7 +26,24 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let forwarder = Forwarder::new(upstream, Duration::from_secs(10))?;
-    serve_connections(listener, forwarder, shutdown, Duration::from_secs(30)).await
+    serve_connections(listener, forwarder, shutdown, Duration::from_secs(30), None).await
+}
+
+pub async fn serve_with_events(
+    listener: TcpListener,
+    upstream: Upstream,
+    shutdown: impl Future<Output = ()>,
+    transport_events: TransportEvents,
+) -> Result<()> {
+    let forwarder = Forwarder::new(upstream, Duration::from_secs(10))?;
+    serve_connections(
+        listener,
+        forwarder,
+        shutdown,
+        Duration::from_secs(30),
+        Some(transport_events),
+    )
+    .await
 }
 
 async fn serve_connections(
@@ -30,6 +51,7 @@ async fn serve_connections(
     forwarder: Forwarder,
     shutdown: impl Future<Output = ()>,
     grace: Duration,
+    transport_events: Option<TransportEvents>,
 ) -> Result<()> {
     let (drain, _) = watch::channel(());
     let mut connections = JoinSet::new();
@@ -41,36 +63,56 @@ async fn serve_connections(
             Some(result) = connections.join_next(), if !connections.is_empty() => { result?; }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                connections.spawn(handle(stream, forwarder.clone(), drain.subscribe()));
+                let events = transport_events.clone().map(ConnectionEvents::new);
+                connections.spawn(handle(stream, forwarder.clone(), drain.subscribe(), events));
             }
         }
     }
     drop(listener);
-    drop(drain);
-    tokio::time::timeout(grace, async {
+    let _ = drain.send(());
+    let drained = tokio::time::timeout(grace, async {
         while let Some(result) = connections.join_next().await {
             result?;
         }
         Ok::<_, tokio::task::JoinError>(())
     })
-    .await
-    .context("shutdown deadline expired with active connections")??;
+    .await;
+    match drained {
+        Ok(result) => result?,
+        Err(_) => {
+            drop(drain);
+            while let Some(result) = connections.join_next().await {
+                result?;
+            }
+            bail!("shutdown deadline expired with active connections");
+        }
+    }
     Ok(())
 }
 
-async fn handle(stream: TcpStream, forwarder: Forwarder, mut drain: watch::Receiver<()>) {
-    let service = service_fn(|request| forwarder.forward(request));
+async fn handle(
+    stream: TcpStream,
+    forwarder: Forwarder,
+    mut drain: watch::Receiver<()>,
+    events: Option<ConnectionEvents>,
+) {
+    let service = service_fn(|request| forwarder.forward(request, events.as_ref()));
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
-    tokio::select! {
-        biased;
-        _ = drain.changed() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+    loop {
+        tokio::select! {
+            biased;
+            change = drain.changed() => {
+                if change.is_err() {
+                    if let Some(events) = &events {events.cancel(Failure::ShutdownDeadline);}
+                    break;
+                }
+                connection.as_mut().graceful_shutdown();
+            }
+            _ = &mut connection => break,
         }
-        _ = &mut connection => {}
     }
 }
 
@@ -87,6 +129,8 @@ mod tests {
             let address = listener.local_addr()?;
             let upstream = format!("https://{}", origin.local_addr()?).parse()?;
             let client = Forwarder::new(upstream, Duration::from_millis(150))?;
+            let transport_events = TransportEvents::default();
+            let mut events = transport_events.subscribe(1, 1)?;
             let (shutdown, stopped) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(serve_connections(
                 listener,
@@ -95,6 +139,7 @@ mod tests {
                     let _ = stopped.await;
                 },
                 Duration::from_secs(1),
+                Some(transport_events),
             ));
             let mut downstream = TcpStream::connect(address).await?;
             downstream
@@ -106,6 +151,24 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 504"), "{response}");
             shutdown.send(()).unwrap();
             server.await??;
+            assert!(matches!(
+                events.recv().await.unwrap().kind,
+                events::EventKind::RequestStarted { .. }
+            ));
+            assert!(matches!(
+                events.recv().await.unwrap().kind,
+                events::EventKind::RequestComplete { bytes: 0 }
+            ));
+            let terminal = events.recv().await.unwrap();
+            assert_eq!(terminal.sequence, 2);
+            assert!(matches!(
+                terminal.kind,
+                events::EventKind::Failed {
+                    cause: events::Failure::ConnectTimeout,
+                    ..
+                }
+            ));
+            assert!(events.recv().await.is_none());
             anyhow::Ok(())
         })
         .await?
@@ -119,6 +182,8 @@ mod tests {
             let address = listener.local_addr()?;
             let upstream = format!("http://{}", origin.local_addr()?).parse()?;
             let client = Forwarder::new(upstream, Duration::from_secs(1))?;
+            let transport_events = TransportEvents::default();
+            let mut events = transport_events.subscribe(1, 1)?;
             let (shutdown, stopped) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(serve_connections(
                 listener,
@@ -127,6 +192,7 @@ mod tests {
                     let _ = stopped.await;
                 },
                 Duration::from_millis(100),
+                Some(transport_events),
             ));
             let mut downstream = TcpStream::connect(address).await?;
             downstream
@@ -137,6 +203,24 @@ mod tests {
             let error = server.await?.unwrap_err();
             assert!(error.to_string().contains("shutdown deadline expired"));
             assert_eq!(downstream.read(&mut [0; 1]).await?, 0);
+            assert!(matches!(
+                events.recv().await.unwrap().kind,
+                events::EventKind::RequestStarted { .. }
+            ));
+            assert!(matches!(
+                events.recv().await.unwrap().kind,
+                events::EventKind::RequestComplete { bytes: 0 }
+            ));
+            let terminal = events.recv().await.unwrap();
+            assert_eq!(terminal.sequence, 2);
+            assert!(matches!(
+                terminal.kind,
+                events::EventKind::Failed {
+                    cause: events::Failure::ShutdownDeadline,
+                    ..
+                }
+            ));
+            assert!(events.recv().await.is_none());
             anyhow::Ok(())
         })
         .await?

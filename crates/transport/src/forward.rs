@@ -16,6 +16,9 @@ use tower::timeout::Timeout;
 use tower::{ServiceExt, util::BoxCloneSyncService};
 
 use crate::Upstream;
+use crate::events::{ContentHeaders, Failure};
+use crate::exchange::{ConnectionEvents, Direction, Exchange};
+use tokio_util::sync::PollSemaphore;
 
 type Connector =
     BoxCloneSyncService<hyper::Uri, MaybeHttpsStream<TokioIo<TcpStream>>, tower::BoxError>;
@@ -48,18 +51,29 @@ impl Forwarder {
     pub(super) async fn forward(
         &self,
         request: Request<Incoming>,
+        events: Option<&ConnectionEvents>,
     ) -> Result<ProxyResponse, Infallible> {
+        let exchange = match events {
+            Some(events) => events.start(&request).await,
+            None => None,
+        };
+        let reject = |status, cause| {
+            if let Some(exchange) = &exchange {
+                exchange.fail(cause, Some(status));
+            }
+            Ok(error_response(status))
+        };
         if request.method() == Method::CONNECT
             || request.headers().contains_key(header::UPGRADE)
             || connection_tokens(request.headers()).any(|name| name == header::UPGRADE)
         {
-            return Ok(error_response(StatusCode::NOT_IMPLEMENTED));
+            return reject(StatusCode::NOT_IMPLEMENTED, Failure::UnsupportedRequest);
         }
         if !supported_transfer_encoding(request.headers()) {
-            return Ok(error_response(StatusCode::NOT_IMPLEMENTED));
+            return reject(StatusCode::NOT_IMPLEMENTED, Failure::UnsupportedRequest);
         }
         let Ok(destination) = self.upstream.destination(request.uri()) else {
-            return Ok(error_response(StatusCode::BAD_REQUEST));
+            return reject(StatusCode::BAD_REQUEST, Failure::InvalidRequestTarget);
         };
         let (mut parts, body) = request.into_parts();
         strip_hop_headers(&mut parts.headers);
@@ -67,29 +81,47 @@ impl Forwarder {
         parts.uri = destination;
         parts.version = Version::HTTP_11;
         parts.extensions.clear();
-        let request = Request::from_parts(parts, DataBody(body));
+        let request = Request::from_parts(
+            parts,
+            DataBody::new(body, exchange.as_ref(), Direction::Request),
+        );
         match self.client.request(request).await {
             Ok(response)
                 if response.status() == StatusCode::SWITCHING_PROTOCOLS
                     || !supported_transfer_encoding(response.headers()) =>
             {
-                Ok(error_response(StatusCode::BAD_GATEWAY))
+                reject(StatusCode::BAD_GATEWAY, Failure::UnsupportedResponse)
             }
             Ok(response) => {
                 let (mut parts, body) = response.into_parts();
                 strip_hop_headers(&mut parts.headers);
                 parts.extensions.clear();
-                Ok(Response::from_parts(parts, Either::Left(DataBody(body))))
+                if let Some(exchange) = &exchange {
+                    exchange
+                        .response(
+                            parts.status,
+                            ContentHeaders::from_headers(&parts.headers),
+                            body.is_end_stream(),
+                        )
+                        .await;
+                }
+                Ok(Response::from_parts(
+                    parts,
+                    Either::Left(DataBody::new(body, exchange.as_ref(), Direction::Response)),
+                ))
             }
             Err(error) => {
+                let connect = error.is_connect();
                 let timed_out = anyhow::Error::new(error)
                     .chain()
                     .any(|cause| cause.is::<tower::timeout::error::Elapsed>());
-                Ok(error_response(if timed_out {
-                    StatusCode::GATEWAY_TIMEOUT
+                if timed_out {
+                    reject(StatusCode::GATEWAY_TIMEOUT, Failure::ConnectTimeout)
+                } else if connect {
+                    reject(StatusCode::BAD_GATEWAY, Failure::UpstreamConnect)
                 } else {
-                    StatusCode::BAD_GATEWAY
-                }))
+                    reject(StatusCode::BAD_GATEWAY, Failure::UpstreamHeadersUnavailable)
+                }
             }
         }
     }
@@ -104,7 +136,7 @@ fn error_response(status: StatusCode) -> ProxyResponse {
     response
 }
 
-fn connection_tokens(headers: &HeaderMap) -> impl Iterator<Item = HeaderName> + '_ {
+pub(crate) fn connection_tokens(headers: &HeaderMap) -> impl Iterator<Item = HeaderName> + '_ {
     headers
         .get_all(header::CONNECTION)
         .iter()
@@ -151,7 +183,40 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
 
 // Forward only data frames. Keeping the incoming size hint lets Hyper frame
 // empty and known-length bodies without polling them first.
-pub(super) struct DataBody(Incoming);
+pub(super) struct DataBody {
+    inner: Incoming,
+    event_context: Option<Box<BodyEventContext>>,
+}
+
+struct BodyEventContext {
+    exchange: Exchange,
+    direction: Direction,
+    capacity: PollSemaphore,
+}
+
+impl Drop for BodyEventContext {
+    fn drop(&mut self) {
+        if self.direction == Direction::Request {
+            self.exchange.state.lock().unwrap().abandon_upload();
+        }
+    }
+}
+
+impl DataBody {
+    fn new(inner: Incoming, exchange: Option<&Exchange>, direction: Direction) -> Self {
+        let event_context = exchange.map(|e| {
+            Box::new(BodyEventContext {
+                exchange: e.clone(),
+                direction,
+                capacity: PollSemaphore::new(e.queue.ordinary.clone()),
+            })
+        });
+        Self {
+            inner,
+            event_context,
+        }
+    }
+}
 
 impl Body for DataBody {
     type Data = Bytes;
@@ -161,18 +226,42 @@ impl Body for DataBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let this = &mut *self;
         loop {
-            match Pin::new(&mut self.0).poll_frame(cx) {
-                Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => continue,
-                other => return other,
+            let mut pending_event = None;
+            if let Some(event_context) = &mut this.event_context
+                && let Some(credit) = std::task::ready!(event_context.capacity.poll_acquire(cx))
+            {
+                pending_event = Some((
+                    event_context.exchange.state.lock().unwrap(),
+                    event_context.direction,
+                    credit,
+                ));
             }
+            let frame = std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx));
+            if frame
+                .as_ref()
+                .is_some_and(|f| f.as_ref().is_ok_and(|f| f.is_trailers()))
+            {
+                continue;
+            }
+            if let Some((mut state, direction, credit)) = pending_event {
+                match &frame {
+                    Some(Ok(f)) => {
+                        state.observe(direction, f.data_ref(), this.inner.is_end_stream(), credit)
+                    }
+                    None => state.observe(direction, None, true, credit),
+                    Some(Err(_)) => state.body_error(direction),
+                }
+            }
+            return Poll::Ready(frame);
         }
     }
     fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
+        self.inner.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
-        self.0.size_hint()
+        self.inner.size_hint()
     }
 }
 

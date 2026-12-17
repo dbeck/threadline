@@ -195,3 +195,6 @@ async fn disconnect_releases_the_upstream_exchange() -> Result<()> {
     })
     .await
 }
+
+#[path = "proxy/events.rs"]
+mod events;
