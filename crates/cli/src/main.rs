@@ -2,20 +2,33 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+
+mod proxy;
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
     /// Directory of the capture store.
-    #[arg(long, value_name = "DIR")]
-    store: PathBuf,
+    #[arg(long, global = true, value_name = "DIR")]
+    store: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Forward HTTP requests to a single upstream.
+    Proxy {
+        #[arg(long, value_name = "LISTEN=URL")]
+        route: String,
+    },
+    #[command(flatten)]
+    Capture(CaptureCommand),
+}
+
+#[derive(Subcommand)]
+enum CaptureCommand {
     #[command(subcommand)]
     Store(StoreCommand),
     #[command(subcommand)]
@@ -80,10 +93,10 @@ enum TurnCommand {
     },
 }
 
-fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    match cli.command {
-        Command::Store(StoreCommand::Verify) => {
-            let report = threadline_store::verify(cli.store)?;
+fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCode> {
+    match command {
+        CaptureCommand::Store(StoreCommand::Verify) => {
+            let report = threadline_store::verify(store)?;
             if report.problems.is_empty() {
                 println!("Verified indexed blobs: {}", report.checked);
             } else {
@@ -93,29 +106,29 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Command::Step(StepCommand::List) => {
-            let references = threadline_store::list_step_references(cli.store)?;
+        CaptureCommand::Step(StepCommand::List) => {
+            let references = threadline_store::list_step_references(store)?;
             let mut stdout = io::stdout().lock();
             for reference in references {
                 writeln!(stdout, "{reference}")?;
             }
             stdout.flush()?;
         }
-        Command::Step(StepCommand::Content { reference }) => {
-            let bytes = threadline_store::read_step_content(cli.store, &reference)?;
+        CaptureCommand::Step(StepCommand::Content { reference }) => {
+            let bytes = threadline_store::read_step_content(store, &reference)?;
             write_bytes(&bytes)?;
         }
-        Command::Section(SectionCommand::Content { reference }) => {
-            let bytes = threadline_store::read_section_content(cli.store, &reference)?;
+        CaptureCommand::Section(SectionCommand::Content { reference }) => {
+            let bytes = threadline_store::read_section_content(store, &reference)?;
             write_bytes(&bytes)?;
         }
-        Command::Turn(TurnCommand::List {
+        CaptureCommand::Turn(TurnCommand::List {
             kind,
             status,
             limit,
         }) => {
             let turns =
-                threadline_store::list_turns(cli.store, kind.as_deref(), status.as_deref(), limit)?;
+                threadline_store::list_turns(store, kind.as_deref(), status.as_deref(), limit)?;
             let mut stdout = io::stdout().lock();
             for turn in turns {
                 writeln!(
@@ -126,8 +139,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             stdout.flush()?;
         }
-        Command::Turn(TurnCommand::Context { turn_id }) => {
-            let context = threadline_store::turn_context_by_id(cli.store, &turn_id)?;
+        CaptureCommand::Turn(TurnCommand::Context { turn_id }) => {
+            let context = threadline_store::turn_context_by_id(store, &turn_id)?;
             let mut stdout = io::stdout().lock();
             for entry in context.entries {
                 writeln!(
@@ -138,8 +151,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             stdout.flush()?;
         }
-        Command::Turn(TurnCommand::Sections { turn_id }) => {
-            let opening = threadline_store::turn_sections_by_id(cli.store, &turn_id)?;
+        CaptureCommand::Turn(TurnCommand::Sections { turn_id }) => {
+            let opening = threadline_store::turn_sections_by_id(store, &turn_id)?;
             let mut stdout = io::stdout().lock();
             for section in opening.sections {
                 writeln!(
@@ -152,11 +165,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             stdout.flush()?;
         }
-        Command::Turn(TurnCommand::Steps { turn_id, from_step }) => {
+        CaptureCommand::Turn(TurnCommand::Steps { turn_id, from_step }) => {
             let turn = match (turn_id, from_step) {
-                (Some(id), None) => threadline_store::turn_steps_by_id(cli.store, &id)?,
+                (Some(id), None) => threadline_store::turn_steps_by_id(store, &id)?,
                 (None, Some(reference)) => {
-                    threadline_store::turn_steps_from_step(cli.store, &reference)?
+                    threadline_store::turn_steps_from_step(store, &reference)?
                 }
                 _ => unreachable!("clap requires exactly one turn selector"),
             };
@@ -181,6 +194,30 @@ fn write_bytes(bytes: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout.write_all(bytes)?;
     stdout.flush()
+}
+
+fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> ! {
+    Cli::command().error(kind, message).exit()
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    match (cli.command, cli.store) {
+        (Command::Proxy { .. }, Some(_)) => usage_error(
+            ErrorKind::ArgumentConflict,
+            "--store cannot be used with proxy because raw forwarding does not record a capture",
+        ),
+        (Command::Proxy { route }, None) => {
+            let route = proxy::Route::parse(&route)
+                .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, err));
+            proxy::run(route)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        (Command::Capture(command), Some(store)) => run_capture(store, command),
+        (Command::Capture(_), None) => usage_error(
+            ErrorKind::MissingRequiredArgument,
+            "capture commands require --store <DIR>",
+        ),
+    }
 }
 
 fn main() -> ExitCode {

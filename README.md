@@ -11,6 +11,29 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 ```
 
+## Forward a route
+
+Start the proxy with one listener address and one HTTP or HTTPS destination.
+
+```sh
+target/debug/threadline proxy --route '127.0.0.1:8787=http://localhost:11434'
+```
+
+Point the client at `http://127.0.0.1:8787`. If the destination URL includes a
+base path, the proxy prefixes each incoming path with it and keeps the query.
+The listener speaks HTTP/1.1. HTTPS destinations use the system trust roots.
+
+Both bodies stream as bytes, including compressed content. The proxy forwards
+the upstream status and strips hop-by-hop headers and trailers. It supports
+chunked transfer framing and rejects other transfer codings, tunnels, and
+protocol upgrades. Raw forwarding runs without a capture store.
+
+The bound address is printed on stderr. Use listener port zero to let the OS
+choose a port. Ctrl-C stops new work and gives active exchanges 30 seconds to
+finish. A refused upstream connection returns 502 and a connection attempt
+that exceeds 10 seconds returns 504. If the upstream body fails after headers
+have been sent, the client receives an incomplete response.
+
 ## Verify a capture
 
 To check a completed or copied capture, run the built executable from the

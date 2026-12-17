@@ -8,8 +8,13 @@ description = "Command-line tools for Threadline captures"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+http = "1"
 threadline-store = { path = "../store" }
+threadline-transport = { path = "../transport" }
+tokio = { version = "1", features = ["net", "rt", "macros", "signal", "sync"] }
 
 [dev-dependencies]
 rusqlite = "0.43"
 tempfile = "3"
+tokio = { version = "1", features = ["process", "io-util", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

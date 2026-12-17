@@ -1,0 +1,18 @@
+[package]
+name = "threadline-transport"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Streaming HTTP reverse proxy for Threadline"
+
+[dependencies]
+anyhow = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+tokio = { version = "1", features = ["net", "rt", "macros", "sync", "time"] }
+tower = { version = "0.5", features = ["timeout", "util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
