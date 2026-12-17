@@ -42,6 +42,10 @@ session, sequence, kind, status, and timing. `list_turns` reads these rows acros
 The `context_entry` table links an opening context step to the occurrences it recalls.
 `turn_context_by_id` returns those entries in position order with their target references.
 
+The `section` table stores occurrences owned by a step. `turn_sections_by_id` lists
+the sections attached to the opening context, and `read_section_content` reads
+the verified bytes for a section reference.
+
 The writer places a complete file under `tmp/`, then publishes it at its hash
 path before inserting the index row. If registration fails, repeating the put
 verifies the existing file and registers it. A damaged file or inconsistent

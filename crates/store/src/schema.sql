@@ -59,6 +59,17 @@ CREATE TABLE step (
 );
 CREATE INDEX step_by_turn ON step(turn_id, seq);
 
+CREATE TABLE section (
+  section_id   TEXT PRIMARY KEY,
+  step_id      TEXT NOT NULL,
+  parent_id    TEXT,
+  position     INTEGER NOT NULL,
+  kind         TEXT NOT NULL,
+  content_hash TEXT,
+  bytes        INTEGER
+);
+CREATE INDEX section_by_step ON section(step_id, position);
+
 CREATE TABLE context_entry (
   context_entry_id TEXT PRIMARY KEY,
   step_id          TEXT NOT NULL,

@@ -3,12 +3,15 @@
 mod blobs;
 mod context;
 mod lock;
+mod reference;
 mod schema;
+mod section;
 mod step;
 mod turn;
 mod verify;
 
 pub use context::{ContextEntry, TurnContext, turn_context_by_id};
+pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};
 pub use step::{
     TurnStep, TurnSteps, list_step_references, read_step_content, turn_steps_by_id,
     turn_steps_from_step,

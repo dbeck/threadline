@@ -21,6 +21,8 @@ enum Command {
     #[command(subcommand)]
     Step(StepCommand),
     #[command(subcommand)]
+    Section(SectionCommand),
+    #[command(subcommand)]
     Turn(TurnCommand),
 }
 
@@ -35,6 +37,12 @@ enum StepCommand {
     /// List references for the 20 most recent steps with content hashes.
     List,
     /// Write the verified bytes of a referenced step to stdout.
+    Content { reference: String },
+}
+
+#[derive(Subcommand)]
+enum SectionCommand {
+    /// Write the verified bytes of a referenced section to stdout.
     Content { reference: String },
 }
 
@@ -54,6 +62,11 @@ enum TurnCommand {
     },
     /// List the earlier steps recalled when a turn opened.
     Context {
+        #[arg(long, value_name = "ID")]
+        turn_id: String,
+    },
+    /// List sections attached to a turn's opening context.
+    Sections {
         #[arg(long, value_name = "ID")]
         turn_id: String,
     },
@@ -90,9 +103,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Step(StepCommand::Content { reference }) => {
             let bytes = threadline_store::read_step_content(cli.store, &reference)?;
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&bytes)?;
-            stdout.flush()?;
+            write_bytes(&bytes)?;
+        }
+        Command::Section(SectionCommand::Content { reference }) => {
+            let bytes = threadline_store::read_section_content(cli.store, &reference)?;
+            write_bytes(&bytes)?;
         }
         Command::Turn(TurnCommand::List {
             kind,
@@ -123,6 +138,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             stdout.flush()?;
         }
+        Command::Turn(TurnCommand::Sections { turn_id }) => {
+            let opening = threadline_store::turn_sections_by_id(cli.store, &turn_id)?;
+            let mut stdout = io::stdout().lock();
+            for section in opening.sections {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}",
+                    section.position,
+                    section.kind,
+                    section.content_reference.as_deref().unwrap_or("-")
+                )?;
+            }
+            stdout.flush()?;
+        }
         Command::Turn(TurnCommand::Steps { turn_id, from_step }) => {
             let turn = match (turn_id, from_step) {
                 (Some(id), None) => threadline_store::turn_steps_by_id(cli.store, &id)?,
@@ -146,6 +175,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_bytes(bytes: &[u8]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(bytes)?;
+    stdout.flush()
 }
 
 fn main() -> ExitCode {

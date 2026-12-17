@@ -3,8 +3,9 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use rusqlite::Transaction;
 
+use crate::reference::ReferenceTarget::Step;
 use crate::schema;
-use crate::step::{format_reference, recorded_turn_id, validate_id, validate_step_fields};
+use crate::step::{recorded_turn_id, validate_id};
 
 #[derive(Debug)]
 pub struct TurnContext {
@@ -37,7 +38,7 @@ pub fn turn_context_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<TurnC
     })
 }
 
-fn opening_context_id(tx: &Transaction<'_>, turn_id: &str) -> Result<String> {
+pub(super) fn opening_context_id(tx: &Transaction<'_>, turn_id: &str) -> Result<String> {
     let mut statement =
         tx.prepare("SELECT step_id FROM step WHERE turn_id = ?1 AND kind = 'UserContext' LIMIT 2")?;
     let mut rows = statement.query([turn_id])?;
@@ -49,7 +50,7 @@ fn opening_context_id(tx: &Transaction<'_>, turn_id: &str) -> Result<String> {
         rows.next()?.is_none(),
         "turn {turn_id} has multiple opening context steps"
     );
-    validate_step_fields("UserContext", &id)?;
+    Step.validate_fields("UserContext", &id)?;
     Ok(id)
 }
 
@@ -73,7 +74,7 @@ fn context_entries(tx: &Transaction<'_>, context_step_id: &str) -> Result<Vec<Co
             provenance == "recalled",
             "invalid provenance {provenance:?} for context entry {context_entry_id}"
         );
-        validate_step_fields(&kind, &target_step_id)?;
+        Step.validate_fields(&kind, &target_step_id)?;
         let target_kind = row
             .get::<_, Option<String>>("target_kind")?
             .with_context(|| {
@@ -84,7 +85,7 @@ fn context_entries(tx: &Transaction<'_>, context_step_id: &str) -> Result<Vec<Co
             kind == target_kind && target_hash.as_ref() == Some(&hash),
             "context entry {context_entry_id} disagrees with target step {target_step_id}"
         );
-        let content_reference = format_reference(&kind, &target_step_id, &hash)?;
+        let content_reference = Step.format_reference(&kind, &target_step_id, &hash)?;
         entries.push(ContextEntry {
             context_entry_id,
             position: row.get("position")?,

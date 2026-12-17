@@ -331,3 +331,24 @@ fn a_new_store_indexes_context_entries_by_owner_and_position() {
         &["step_id", "position"],
     );
 }
+
+#[test]
+fn a_new_store_indexes_sections_by_owner_and_position() {
+    let dir = tempdir().unwrap();
+    let _store = Store::open(dir.path()).unwrap();
+    let db = index(dir.path());
+    assert_table_columns(
+        &db,
+        "section",
+        &[
+            ("section_id", "TEXT", false, true),
+            ("step_id", "TEXT", true, false),
+            ("parent_id", "TEXT", false, false),
+            ("position", "INTEGER", true, false),
+            ("kind", "TEXT", true, false),
+            ("content_hash", "TEXT", false, false),
+            ("bytes", "INTEGER", false, false),
+        ],
+    );
+    assert_lookup_index(&db, "section", "section_by_step", &["step_id", "position"]);
+}

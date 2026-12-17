@@ -3,7 +3,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction};
 
-use crate::{blobs, checked_size, schema};
+use crate::reference::ReferenceTarget::Step;
+use crate::schema;
 
 pub fn list_step_references(root: impl AsRef<Path>) -> Result<Vec<String>> {
     let db = schema::open_read_only(&root.as_ref().join("store.db"))?;
@@ -18,54 +19,14 @@ pub fn list_step_references(root: impl AsRef<Path>) -> Result<Vec<String>> {
         let kind: String = row.get(0)?;
         let id: String = row.get(1)?;
         let hash: String = row.get(2)?;
-        validate_step_fields(&kind, &id)?;
-        references.push(format_reference(&kind, &id, &hash)?);
+        Step.validate_fields(&kind, &id)?;
+        references.push(Step.format_reference(&kind, &id, &hash)?);
     }
     Ok(references)
 }
 
-pub(super) fn validate_step_fields(kind: &str, id: &str) -> Result<()> {
-    for field in [kind, id] {
-        ensure!(
-            !field.is_empty() && !field.contains(':') && !field.contains(char::is_control),
-            "invalid step reference field {field:?}"
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn format_reference(kind: &str, id: &str, hash: &str) -> Result<String> {
-    blobs::validate_hash(hash).with_context(|| format!("invalid content hash for step {id}"))?;
-    Ok(format!("${kind}:{id}:{hash}"))
-}
-
-fn parse_reference(reference: &str) -> Result<(&str, &str, &str)> {
-    const FORMAT: &str = "expected a step reference of the form $kind:id:hash";
-    let (kind, rest) = reference
-        .strip_prefix('$')
-        .and_then(|text| text.split_once(':'))
-        .context(FORMAT)?;
-    let (id, hash) = rest.split_once(':').context(FORMAT)?;
-    validate_step_fields(kind, id)?;
-    Ok((kind, id, hash))
-}
-
 pub fn read_step_content(root: impl AsRef<Path>, reference: &str) -> Result<Vec<u8>> {
-    let (kind, id, hash) = parse_reference(reference)?;
-    let relative = blobs::relative_path(hash)?;
-
-    let root = root.as_ref();
-    let db = schema::open_read_only(&root.join("store.db"))?;
-    let mut statement = db.prepare(
-        "SELECT b.bytes, b.codec, b.path FROM step AS s JOIN blob AS b ON b.hash = s.content_hash
-         WHERE s.step_id = ?1 AND s.kind = ?2 AND s.content_hash = ?3",
-    ).context("cannot query captured steps")?;
-    let mut rows = statement.query([id, kind, hash])?;
-    let row = rows
-        .next()?
-        .with_context(|| format!("no indexed content matches {reference}"))?;
-    let size = checked_size(row, &relative).with_context(|| format!("blob {hash}"))?;
-    blobs::read(&root.join("blobs").join(relative), hash, size)
+    Step.read_content(root.as_ref(), reference)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,8 +44,7 @@ pub struct TurnStep {
 }
 
 pub fn turn_steps_from_step(root: impl AsRef<Path>, reference: &str) -> Result<TurnSteps> {
-    let (kind, id, hash) = parse_reference(reference)?;
-    blobs::validate_hash(hash)?;
+    let (kind, id, hash) = Step.parse_reference(reference)?;
     let mut db = schema::open_read_only(&root.as_ref().join("store.db"))?;
     let tx = db.transaction()?;
     let turn_id = tx
@@ -137,10 +97,10 @@ fn read_turn_steps(tx: &Transaction<'_>, turn_id: String) -> Result<TurnSteps> {
         let kind: String = row.get(1)?;
         let step_id: String = row.get(2)?;
         let hash: Option<String> = row.get(3)?;
-        validate_step_fields(&kind, &step_id)?;
+        Step.validate_fields(&kind, &step_id)?;
         let content_reference = hash
             .as_deref()
-            .map(|hash| format_reference(&kind, &step_id, hash))
+            .map(|hash| Step.format_reference(&kind, &step_id, hash))
             .transpose()?;
         steps.push(TurnStep {
             step_id,

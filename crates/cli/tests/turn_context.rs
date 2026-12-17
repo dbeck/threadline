@@ -1,38 +1,15 @@
+mod common;
+
+use common::{assert_error, cli, stdout};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use threadline_store::{Store, turn_context_by_id};
 
-fn cli(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_threadline"))
-        .arg("--store")
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap()
-}
-
 fn context(root: &Path, id: &str) -> Output {
     cli(root, &["turn", "context", "--turn-id", id])
-}
-
-fn stdout(output: Output) -> Vec<u8> {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stderr.is_empty());
-    output.stdout
-}
-
-fn assert_error(output: Output, code: i32, message: &str) {
-    assert_eq!(output.status.code(), Some(code));
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains(message), "{stderr}");
 }
 
 fn insert_turns(db: &Connection) {

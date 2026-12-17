@@ -124,3 +124,27 @@ target/debug/threadline --store ./capture step content '$ToolResult:00000000-044
 
 An opening context with zero entries succeeds with empty output. An unknown
 turn ID or a turn missing its opening context exits with code 1 and a diagnostic.
+
+## Read the system prompt and tools at turn opening
+
+List a completed work turn, then copy its first field into `--turn-id`.
+
+```sh
+target/debug/threadline --store ./capture turn list --kind work --status completed --limit 1
+target/debug/threadline --store ./capture turn sections --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06
+```
+
+Each line gives the position, kind, and content reference of a section attached
+to the opening context, separated by tabs. Sections appear in position order,
+with ties ordered by section ID. A dash marks a section with no recorded hash.
+A turn whose opening context has no sections produces empty output.
+
+Copy the third field of a content-bearing row into `section content`. Keep the
+reference in single quotes. For example, to extract a recorded system prompt:
+
+```sh
+target/debug/threadline --store ./capture section content '$SystemPrompt:00000000-0834-76c6-a394-579ae441c25d:8ae405a9bdad982aabc22f31d4700a6ae14f0dc5a3336b621027b15ebef7e833'
+```
+
+The command writes the verified bytes exactly as stored, including any final
+newline. A lookup or integrity error leaves stdout empty and exits with code 1.
