@@ -1,6 +1,7 @@
 //! Store bytes in a Threadline capture and retrieve them by SHA-256.
 
 mod blobs;
+mod capture;
 mod context;
 mod lock;
 mod reference;
@@ -10,6 +11,7 @@ mod step;
 mod turn;
 mod verify;
 
+pub use capture::{CaptureStore, EventBlob, EventRecord};
 pub use context::{ContextEntry, TurnContext, turn_context_by_id};
 pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};
 pub use step::{
@@ -33,20 +35,28 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root.as_ref();
+        Self::open_writer(root.as_ref(), false)
+    }
+
+    fn open_writer(root: &Path, capture: bool) -> Result<Self> {
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
-        let path = root.join("store.db");
         let lock_path = root.join("writer.lock");
         // Reject unrelated databases before creating or updating a writer lock.
         // schema::open rechecks the version under the lock.
-        if path.try_exists()? {
-            schema::open_read_only(&path)?;
-        }
+        schema::check_destination(&root, capture)?;
         let lock = lock::acquire(&lock_path)?;
-        let db = schema::open(&root)?;
+        if capture && !root.join("store.db").try_exists()? {
+            schema::check_destination(&root, true)?;
+        }
+        let db = schema::open(&root, capture)?;
         fs::create_dir_all(root.join("blobs"))?;
         fs::create_dir_all(root.join("tmp"))?;
+        if capture {
+            for directory in root.ancestors() {
+                File::open(directory)?.sync_all()?;
+            }
+        }
         Ok(Self {
             root,
             db,
@@ -57,32 +67,34 @@ impl Store {
     /// Store exact bytes and return their lowercase SHA-256 digest.
     /// Repeated content keeps the kind supplied on its first successful insertion.
     pub fn put(&self, kind: &str, bytes: &[u8]) -> Result<String> {
+        let blob = self.prepare_blob(bytes)?;
+        if !blob.indexed {
+            blob.register(&self.db, kind)?;
+        }
+        Ok(blob.hash)
+    }
+
+    fn prepare_blob(&self, bytes: &[u8]) -> Result<PreparedBlob> {
         let hash = blobs::hash(bytes);
         let relative = blobs::relative_path(&hash)?;
         let path = self.root.join("blobs").join(&relative);
         let size = i64::try_from(bytes.len())?;
-        if let Some(indexed_size) = self.indexed_size(&hash, &relative)? {
-            ensure!(
-                indexed_size == size,
-                "size mismatch in blob index for {hash}"
-            );
+        let indexed_size = self.indexed_size(&hash, &relative)?;
+        if let Some(indexed) = indexed_size {
+            ensure!(indexed == size, "size mismatch in blob index for {hash}");
             blobs::read(&path, &hash, size)?;
-            return Ok(hash);
-        }
-
-        // A failed insert can leave a complete file. Verify it before adopting it on retry.
-        if path.try_exists()? {
+        } else if path.try_exists()? {
+            // A retry may find a published file whose index insertion failed.
             blobs::read(&path, &hash, size)?;
         } else {
             blobs::publish(&path, &self.root.join("tmp"), bytes)?;
         }
-        self.db
-            .execute(
-                "INSERT INTO blob(hash, kind, bytes, codec, path) VALUES (?1, ?2, ?3, 'none', ?4)",
-                params![hash, kind, size, relative],
-            )
-            .context("register blob")?;
-        Ok(hash)
+        Ok(PreparedBlob {
+            hash,
+            relative,
+            size,
+            indexed: indexed_size.is_some(),
+        })
     }
 
     pub fn get(&self, hash: &str) -> Result<Vec<u8>> {
@@ -112,4 +124,22 @@ fn checked_size(row: &Row<'_>, relative: &str) -> Result<i64> {
     ensure!(codec == "none", "unsupported blob codec {codec:?}");
     ensure!(size >= 0, "negative size in blob index");
     Ok(size)
+}
+
+struct PreparedBlob {
+    hash: String,
+    relative: String,
+    size: i64,
+    indexed: bool,
+}
+
+impl PreparedBlob {
+    fn register(&self, db: &Connection, kind: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO blob(hash, kind, bytes, codec, path) VALUES (?1, ?2, ?3, 'none', ?4)",
+            params![self.hash, kind, self.size, self.relative],
+        )
+        .context("register blob")?;
+        Ok(())
+    }
 }

@@ -9,11 +9,13 @@ description = "Command-line tools for Threadline captures"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 http = "1"
+threadline-capture = { path = "../capture" }
 threadline-store = { path = "../store" }
 threadline-transport = { path = "../transport" }
 tokio = { version = "1", features = ["net", "rt", "macros", "signal", "sync"] }
 
 [dev-dependencies]
+serde_json = "1"
 rusqlite = "0.43"
 tempfile = "3"
 tokio = { version = "1", features = ["process", "io-util", "time"] }

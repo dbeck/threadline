@@ -202,14 +202,10 @@ fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> ! {
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match (cli.command, cli.store) {
-        (Command::Proxy { .. }, Some(_)) => usage_error(
-            ErrorKind::ArgumentConflict,
-            "--store cannot be used with proxy because raw forwarding does not record a capture",
-        ),
-        (Command::Proxy { route }, None) => {
+        (Command::Proxy { route }, store) => {
             let route = proxy::Route::parse(&route)
                 .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, err));
-            proxy::run(route)?;
+            proxy::run(route, store)?;
             Ok(ExitCode::SUCCESS)
         }
         (Command::Capture(command), Some(store)) => run_capture(store, command),

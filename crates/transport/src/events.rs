@@ -164,8 +164,20 @@ impl EventReceiver {
             return Some(event);
         }
         let entry = self.receiver.recv().await?;
+        Some(self.unpack(entry))
+    }
+
+    pub fn blocking_recv(&mut self) -> Option<TransportEvent> {
+        if let Some(event) = self.next.take() {
+            return Some(event);
+        }
+        let entry = self.receiver.blocking_recv()?;
+        Some(self.unpack(entry))
+    }
+
+    fn unpack(&mut self, entry: Entry) -> TransportEvent {
         self.next = entry.second;
-        Some(entry.first)
+        entry.first
     }
 }
 

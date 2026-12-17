@@ -26,13 +26,28 @@ The listener speaks HTTP/1.1. HTTPS destinations use the system trust roots.
 Both bodies stream as bytes, including compressed content. The proxy forwards
 the upstream status and strips hop-by-hop headers and trailers. It supports
 chunked transfer framing and rejects other transfer codings, tunnels, and
-protocol upgrades. Raw forwarding runs without a capture store.
+protocol upgrades. Without `--store`, the proxy forwards traffic without recording it.
 
 The bound address is printed on stderr. Use listener port zero to let the OS
 choose a port. Ctrl-C stops new work and gives active exchanges 30 seconds to
 finish. A refused upstream connection returns 502 and a connection attempt
 that exceeds 10 seconds returns 504. If the upstream body fails after headers
 have been sent, the client receives an incomplete response.
+
+## Record raw exchanges
+
+Use a new directory for the first capture. The same directory can be reopened
+to append later exchanges.
+
+```sh
+target/debug/threadline --store ./capture proxy --route '127.0.0.1:8787=http://localhost:11434'
+```
+
+The writer records events in the SQLite `event` table and stores exact body
+chunks by SHA-256, including compressed bytes and any sensitive data in the
+body. For one exchange, order rows by `event_id` to recover observation
+order. A recorded prefix without a terminal event has an unknown outcome.
+Ctrl-C drains the writer before exit. A storage failure stops the proxy.
 
 ## Verify a capture
 

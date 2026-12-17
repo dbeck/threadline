@@ -1,0 +1,12 @@
+[package]
+name = "threadline-capture"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Record raw HTTP exchanges in a Threadline store"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+threadline-store = { path = "../store" }
+threadline-transport = { path = "../transport" }

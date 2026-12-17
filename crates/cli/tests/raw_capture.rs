@@ -1,0 +1,672 @@
+#![cfg(unix)]
+
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use threadline_store::Store;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command as AsyncCommand};
+use tokio::time::{sleep, timeout};
+
+const BIN: &str = env!("CARGO_BIN_EXE_threadline");
+
+struct Proxy {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl Proxy {
+    async fn start(root: &Path, url: &str, store_first: bool) -> Result<Self> {
+        let route = format!("127.0.0.1:0={url}");
+        let mut cmd = AsyncCommand::new(BIN);
+        if store_first {
+            cmd.arg("--store").arg(root);
+        }
+        cmd.args(["proxy", "--route", &route]);
+        if !store_first {
+            cmd.arg("--store").arg(root);
+        }
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut log = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        log.read_line(&mut line).await?;
+        let addr = line
+            .trim()
+            .strip_prefix("Listening on ")
+            .with_context(|| line.clone())?
+            .parse()?;
+        child.stderr = Some(log.into_inner());
+        Ok(Self { child, addr })
+    }
+
+    async fn request(&self, wire: &[u8]) -> Result<BufReader<TcpStream>> {
+        let mut socket = TcpStream::connect(self.addr).await?;
+        socket.write_all(wire).await?;
+        Ok(BufReader::new(socket))
+    }
+
+    fn interrupt(&self) -> Result<()> {
+        ensure!(
+            Command::new("kill")
+                .args([
+                    "-INT",
+                    &self.child.id().context("proxy exited")?.to_string()
+                ])
+                .status()?
+                .success(),
+            "signal failed"
+        );
+        Ok(())
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.interrupt()?;
+        let output = self.child.wait_with_output().await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+}
+
+async fn headers(peer: &mut BufReader<TcpStream>) -> Result<String> {
+    let mut result = String::new();
+    loop {
+        let mut line = String::new();
+        ensure!(peer.read_line(&mut line).await? > 0, "incomplete headers");
+        if line == "\r\n" {
+            return Ok(result);
+        }
+        result.push_str(&line);
+    }
+}
+
+async fn read_chunk(peer: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
+    let mut line = String::new();
+    peer.read_line(&mut line).await?;
+    let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)?;
+    if size == 0 {
+        headers(peer).await?;
+        return Ok(Vec::new());
+    }
+    let mut bytes = vec![0; size];
+    peer.read_exact(&mut bytes).await?;
+    let mut end = [0; 2];
+    peer.read_exact(&mut end).await?;
+    ensure!(&end == b"\r\n", "missing chunk delimiter");
+    Ok(bytes)
+}
+
+async fn peer(origin: &TcpListener) -> Result<BufReader<TcpStream>> {
+    let mut peer = BufReader::new(origin.accept().await?.0);
+    headers(&mut peer).await?;
+    Ok(peer)
+}
+
+fn db(root: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        root.join("store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+async fn wait_for(root: &Path, kind: &str) -> Result<()> {
+    let db = db(root)?;
+    loop {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event WHERE type=?1)",
+            [kind],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+struct Evidence {
+    kind: String,
+    payload: Value,
+    chunk: Option<Vec<u8>>,
+}
+
+fn evidence(root: &Path, path: &str) -> Result<Vec<Evidence>> {
+    let db = db(root)?;
+    let store = Store::open(root)?;
+    let mut stmt = db.prepare(
+        "SELECT type, payload, blobs FROM event WHERE exchange_id=(
+            SELECT exchange_id FROM event WHERE type='raw_request_started'
+            AND json_extract(payload,'$.path')=?1
+        ) ORDER BY event_id COLLATE BINARY",
+    )?;
+    let mut rows = stmt.query([path])?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next()? {
+        let payload: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let refs: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        assert_eq!(payload["sequence"], json!(records.len()));
+        let chunk = refs["chunk"]
+            .as_str()
+            .map(|hash| store.get(hash))
+            .transpose()?;
+        records.push(Evidence {
+            kind: row.get(0)?,
+            payload,
+            chunk,
+        });
+    }
+    ensure!(!records.is_empty(), "no events for {path}");
+    Ok(records)
+}
+
+fn body(rows: &[Evidence], kind: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for row in rows.iter().filter(|r| r.kind == kind) {
+        assert_eq!(row.payload["offset"], json!(bytes.len()));
+        let part = row.chunk.as_ref().unwrap();
+        assert_eq!(row.payload["bytes"], json!(part.len()));
+        bytes.extend(part);
+    }
+    bytes
+}
+
+#[tokio::test]
+async fn records_exact_bytes_and_drains_on_shutdown() -> Result<()> {
+    timeout(Duration::from_secs(12), capture_binary_exchange()).await?
+}
+
+async fn capture_binary_exchange() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("capture");
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", origin.local_addr()?);
+    let proxy = Proxy::start(&root, &url, true).await?;
+    let mut client=proxy.request(b"POST /data?private=1 HTTP/1.1\r\nHost: local\r\nConnection: close\r\nAuthorization: private\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\n\x00\xffbc").await?;
+    let mut upstream = peer(&origin).await?;
+    let mut request = [0; 4];
+    upstream.read_exact(&mut request).await?;
+    // A gzip member containing an empty body.
+    let gzip = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    upstream.get_mut().write_all(b"HTTP/1.1 429 Limited\r\nTransfer-Encoding: chunked\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\nTrailer: X-End\r\n\r\n14\r\n").await?;
+    upstream.get_mut().write_all(&gzip).await?;
+    upstream
+        .get_mut()
+        .write_all(b"\r\n0\r\nX-End: private\r\n\r\n")
+        .await?;
+    assert!(headers(&mut client).await?.starts_with("HTTP/1.1 429"));
+    let mut response = Vec::new();
+    loop {
+        let part = read_chunk(&mut client).await?;
+        if part.is_empty() {
+            break;
+        }
+        response.extend(part);
+    }
+    assert_eq!(response, gzip);
+    proxy.stop().await?;
+    let records = evidence(&root, "/data")?;
+    assert_eq!(body(&records, "raw_request_chunk"), request);
+    assert_eq!(body(&records, "raw_response_chunk"), gzip);
+    assert_eq!(records.last().unwrap().kind, "raw_completed");
+    assert_eq!(records.last().unwrap().payload["status"], 429);
+    assert!(
+        records.iter().any(
+            |r| r.payload["content_headers"]["content_encoding"] == json!(["identity", "gzip"])
+        )
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.payload.to_string().contains("private"))
+    );
+    let db = db(&root)?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        7
+    );
+    for table in ["turn", "step", "section", "context_entry"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    assert!(
+        Command::new(BIN)
+            .arg("--store")
+            .arg(&root)
+            .args(["store", "verify"])
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_capture_preserves_its_prefix_and_restarts() -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", origin.local_addr()?);
+        let mut proxy = Proxy::start(root, &url, false).await?;
+        let second = Command::new(BIN)
+            .arg("--store")
+            .arg(root)
+            .args(["proxy", "--route", &format!("127.0.0.1:0={url}")])
+            .output()?;
+        assert_eq!(second.status.code(), Some(1));
+        assert!(String::from_utf8(second.stderr)?.contains("another writer"));
+        let _client = proxy
+            .request(b"GET /interrupted HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await?;
+        let mut upstream = peer(&origin).await?;
+        upstream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
+            .await?;
+        wait_for(root, "raw_response_chunk").await?;
+        proxy.child.kill().await?;
+        drop(upstream);
+        drop(origin);
+        let proxy = Proxy::start(root, &url, false).await?;
+        let mut client = proxy
+            .request(b"GET /refused HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await?;
+        assert!(headers(&mut client).await?.starts_with("HTTP/1.1 502"));
+        proxy.stop().await?;
+        let rows = evidence(root, "/interrupted")?;
+        assert_eq!(body(&rows, "raw_response_chunk"), b"abc");
+        assert_eq!(rows.last().unwrap().kind, "raw_response_chunk");
+        let rows = evidence(root, "/refused")?;
+        let failure = rows.last().unwrap();
+        assert_eq!(failure.kind, "raw_failed");
+        assert_eq!(failure.payload["cause"], "upstream_connect");
+        assert_eq!(failure.payload["proxy_status"], 502);
+        assert!(failure.payload["provider_status"].is_null());
+        assert!(body(&rows, "raw_response_chunk").is_empty());
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_failed_append_stops_the_listener_even_during_drain() -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        for interrupt in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let origin = TcpListener::bind("127.0.0.1:0").await?;
+            let proxy = Proxy::start(
+                tmp.path(),
+                &format!("http://{}", origin.local_addr()?),
+                true,
+            )
+            .await?;
+            let _client = proxy
+                .request(b"POST /failure HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab")
+                .await?;
+            let mut upstream = peer(&origin).await?;
+            wait_for(tmp.path(), "raw_request_complete").await?;
+            let db = Connection::open(tmp.path().join("store.db"))?;
+            db.execute_batch(
+                "BEGIN IMMEDIATE; CREATE TRIGGER write_failure BEFORE INSERT ON event
+                BEGIN SELECT RAISE(ABORT,'injected writer failure'); END;",
+            )?;
+            upstream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\na")
+                .await?;
+            if interrupt {
+                proxy.interrupt()?;
+            }
+            db.execute_batch("COMMIT")?;
+            let addr = proxy.addr;
+            let output = proxy.child.wait_with_output().await?;
+            assert_eq!(output.status.code(), Some(1));
+            let diagnostic = String::from_utf8(output.stderr)?;
+            assert!(
+                diagnostic.contains("injected writer failure"),
+                "{diagnostic}"
+            );
+            assert_eq!(
+                TcpStream::connect(addr).await.unwrap_err().kind(),
+                ErrorKind::ConnectionRefused
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM event WHERE type='raw_completed'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn early_replies_preserve_the_upload_disposition() -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        for abandon in [false, true] {
+            let root = tempfile::tempdir()?;
+            let origin = TcpListener::bind("127.0.0.1:0").await?;
+            let proxy = Proxy::start(
+                root.path(),
+                &format!("http://{}", origin.local_addr()?),
+                false,
+            )
+            .await?;
+            let mut client = proxy
+                .request(b"POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nabc")
+                .await?;
+            let mut upstream = peer(&origin).await?;
+            let mut bytes = [0; 3];
+            upstream.read_exact(&mut bytes).await?;
+            upstream
+                .get_mut()
+                .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 1\r\n\r\n")
+                .await?;
+            assert!(headers(&mut client).await?.starts_with("HTTP/1.1 413"));
+            if !abandon {
+                client.get_mut().write_all(b"def").await?;
+                upstream.read_exact(&mut bytes).await?;
+            }
+            upstream.get_mut().write_all(b"x").await?;
+            drop(upstream);
+            assert_eq!(client.read_u8().await?, b'x');
+            drop(client);
+            proxy.stop().await?;
+            let rows = evidence(root.path(), "/early")?;
+            let end = rows.last().unwrap();
+            assert_eq!(end.kind, "raw_completed");
+            assert_eq!(end.payload["status"], 413);
+            assert_eq!(end.payload["body"]["request_complete"], !abandon);
+            let expected: &[u8] = if abandon { b"abc" } else { b"abcdef" };
+            assert_eq!(body(&rows, "raw_request_chunk"), expected);
+            assert_eq!(body(&rows, "raw_response_chunk"), b"x");
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn distinguishes_provider_502_truncation_disconnect_and_rejection() -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        let root = tempfile::tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::start(
+            root.path(),
+            &format!("http://{}", origin.local_addr()?),
+            true,
+        )
+        .await?;
+        for path in ["provider", "truncated", "disconnect", "head"] {
+            let method = if path == "head" { "HEAD" } else { "GET" };
+            let connection = if path == "disconnect" {
+                "keep-alive"
+            } else {
+                "close"
+            };
+            let mut client = proxy
+                .request(
+                    format!(
+                        "{method} /{path} HTTP/1.1\r\nHost: x\r\nConnection: {connection}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            let mut upstream = timeout(Duration::from_secs(4), peer(&origin))
+                .await
+                .with_context(|| format!("provider received no {path} request"))??;
+            let wire: &[u8] = match path {
+                "provider" => {
+                    b"HTTP/1.1 502 Provider\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx"
+                }
+                "head" => b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 42\r\n\r\n",
+                _ => b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nx",
+            };
+            upstream.get_mut().write_all(wire).await?;
+            headers(&mut client).await?;
+            if path != "head" {
+                assert_eq!(client.read_u8().await?, b'x');
+            }
+            if path == "disconnect" {
+                drop(client);
+                assert_eq!(
+                    timeout(Duration::from_secs(4), upstream.read(&mut [0]))
+                        .await
+                        .context("provider connection stayed open after client disconnected")??,
+                    0
+                );
+            } else {
+                drop(upstream);
+                assert_eq!(client.read(&mut [0]).await?, 0);
+            }
+        }
+        let mut rejected = proxy
+            .request(
+                b"GET /reject HTTP/1.1\r\nHost: x\r\nUpgrade: test\r\nConnection: upgrade\r\n\r\n",
+            )
+            .await?;
+        assert!(headers(&mut rejected).await?.starts_with("HTTP/1.1 501"));
+        proxy.stop().await?;
+        for (path, cause) in [
+            ("/truncated", "upstream_body"),
+            ("/disconnect", "downstream_cancelled"),
+            ("/reject", "unsupported_request"),
+        ] {
+            let rows = evidence(root.path(), path)?;
+            let end = rows.last().unwrap();
+            assert_eq!(end.kind, "raw_failed");
+            assert_eq!(end.payload["cause"], cause);
+            if path == "/reject" {
+                assert_eq!(end.payload["proxy_status"], 501);
+            } else {
+                assert_eq!(end.payload["provider_status"], 200);
+                assert!(end.payload["proxy_status"].is_null());
+                assert_eq!(body(&rows, "raw_response_chunk"), b"x");
+            }
+        }
+        let head = evidence(root.path(), "/head")?;
+        assert!(
+            head.iter()
+                .any(|r| r.payload["content_headers"]["content_length"] == 42)
+        );
+        assert_eq!(head.last().unwrap().payload["body"]["response_bytes"], 0);
+        let provider = evidence(root.path(), "/provider")?;
+        assert_eq!(provider.last().unwrap().kind, "raw_completed");
+        assert_eq!(provider.last().unwrap().payload["status"], 502);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_shutdown_deadline_drains_its_terminal_event() -> Result<()> {
+    timeout(Duration::from_secs(45), async {
+        let root = tempfile::tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::start(
+            root.path(),
+            &format!("http://{}", origin.local_addr()?),
+            true,
+        )
+        .await?;
+        let _client = proxy
+            .request(b"GET /grace HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await?;
+        let _stalled = peer(&origin).await?;
+        proxy.interrupt()?;
+        let output = proxy.child.wait_with_output().await?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8(output.stderr)?.contains("deadline"));
+        let rows = evidence(root.path(), "/grace")?;
+        assert_eq!(rows.last().unwrap().payload["cause"], "shutdown_deadline");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_stalled_tls_handshake_records_the_local_deadline() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        let root = tempfile::tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::start(
+            root.path(),
+            &format!("https://{}", origin.local_addr()?),
+            true,
+        )
+        .await?;
+        let mut client = proxy
+            .request(b"GET /tls HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await?;
+        let _stalled = origin.accept().await?;
+        assert!(headers(&mut client).await?.starts_with("HTTP/1.1 504"));
+        proxy.stop().await?;
+        let rows = evidence(root.path(), "/tls")?;
+        let end = &rows.last().unwrap().payload;
+        assert_eq!(end["cause"], "connect_timeout");
+        assert_eq!(end["proxy_status"], 504);
+        assert!(end["provider_status"].is_null());
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn paused_capture_applies_backpressure_and_resumes_without_a_gap() -> Result<()> {
+    timeout(Duration::from_secs(10), pause_and_resume_capture()).await?
+}
+
+async fn pause_and_resume_capture() -> Result<()> {
+    use threadline_transport::events::TransportEvents;
+    use tokio::sync::oneshot;
+    let root = tempfile::tempdir()?;
+    let mut store = threadline_store::CaptureStore::open(root.path())?;
+    let events = TransportEvents::default();
+    let mut receiver = events.subscribe(1, 1)?;
+    let (resume, paused) = oneshot::channel::<()>();
+    let writer = tokio::task::spawn_blocking(move || {
+        paused.blocking_recv()?;
+        threadline_capture::record(&mut receiver, &mut store)
+    });
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(threadline_transport::serve_with_events(
+        listener,
+        format!("http://{}", origin.local_addr()?).parse()?,
+        async {
+            let _ = stopped.await;
+        },
+        events,
+    ));
+    let mut client = BufReader::new(TcpStream::connect(addr).await?);
+    client.get_mut().write_all(b"POST /paused HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n").await?;
+    let mut upstream = peer(&origin).await?;
+    assert!(upstream.buffer().is_empty());
+    assert_eq!(
+        upstream.get_ref().try_read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    resume.send(()).unwrap();
+    let mut prefix = Vec::new();
+    while prefix.len() < 2 {
+        let bytes = read_chunk(&mut upstream).await?;
+        ensure!(!bytes.is_empty(), "upload ended before prefix");
+        prefix.extend(bytes);
+    }
+    assert_eq!(prefix, b"ab");
+    client
+        .get_mut()
+        .write_all(b"1\r\nc\r\n0\r\nTrailer: omit\r\n\r\n")
+        .await?;
+    wait_for(root.path(), "raw_request_complete").await?;
+    upstream
+        .get_mut()
+        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        .await?;
+    assert!(headers(&mut client).await?.starts_with("HTTP/1.1 204"));
+    stop.send(()).unwrap();
+    server.await??;
+    writer.await??;
+    let rows = evidence(root.path(), "/paused")?;
+    assert_eq!(body(&rows, "raw_request_chunk"), b"abc");
+    assert_eq!(rows.last().unwrap().payload["status"], 204);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interleaved_exchanges_keep_independent_sequences_and_offsets() -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        let root = tempfile::tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::start(
+            root.path(),
+            &format!("http://{}", origin.local_addr()?),
+            true,
+        )
+        .await?;
+        let mut first = proxy
+            .request(b"POST /first HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na")
+            .await?;
+        let mut first_peer = peer(&origin).await?;
+        assert_eq!(first_peer.read_u8().await?, b'a');
+        let mut second = proxy
+            .request(b"POST /second HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nz")
+            .await?;
+        let mut second_peer = peer(&origin).await?;
+        assert_eq!(second_peer.read_u8().await?, b'z');
+        second_peer
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2")
+            .await?;
+        headers(&mut second).await?;
+        assert_eq!(second.read_u8().await?, b'2');
+        first.get_mut().write_all(b"b").await?;
+        assert_eq!(first_peer.read_u8().await?, b'b');
+        first_peer
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1")
+            .await?;
+        headers(&mut first).await?;
+        assert_eq!(first.read_u8().await?, b'1');
+        drop((first, second));
+        proxy.stop().await?;
+        for (path, request, response) in
+            [("/first", b"ab".as_slice(), b"1"), ("/second", b"z", b"2")]
+        {
+            let rows = evidence(root.path(), path)?;
+            assert_eq!(body(&rows, "raw_request_chunk"), request);
+            assert_eq!(body(&rows, "raw_response_chunk"), response);
+            assert_eq!(rows.last().unwrap().kind, "raw_completed");
+        }
+        Ok(())
+    })
+    .await?
+}
