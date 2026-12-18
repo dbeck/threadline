@@ -191,8 +191,9 @@ fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
     let root = tmp.path();
     let mut store = ConversationStore::open(root)?;
     assert!(ConversationStore::open(root).is_err());
+    assert_eq!(store.position, 0);
     store.record_issue(ID, 0, issue(), None)?;
-    drop(store);
+    store.close()?;
     let lock = root.join("writer.lock");
     std::fs::remove_file(&lock)?;
     assert!(CaptureStore::open(root).is_err());
@@ -201,7 +202,7 @@ fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
     assert!(!lock.exists());
     let db = Connection::open(root.join("store.db"))?;
     let state: Vec<u8> = db.query_row(
-        "SELECT state FROM checkpoint WHERE id=1 AND format=1 AND last_change_seq=0",
+        "SELECT state FROM checkpoint WHERE id=1 AND format=1 AND last_change_seq=1",
         [],
         |r| r.get(0),
     )?;
@@ -320,7 +321,11 @@ fn retention_changes_preserve_existing_exchanges_without_backfill() -> Result<()
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].exchange_id, ID.to_string());
     let db = schema::open_read_only(&root.join("store.db"))?;
-    assert_eq!(count(&db, "parsed_change"), 3);
+    assert_eq!(count(&db, "parsed_change"), 4);
+    assert!(matches!(
+        inputs(&db, 3)?[..],
+        [ParsedEvent::CaptureIssue { .. }]
+    ));
     Ok(())
 }
 
@@ -378,7 +383,7 @@ fn any_insert_failure_rolls_back_the_whole_capture_and_leaves_adoptable_files() 
 }
 
 #[test]
-fn populated_store_requires_restoration_before_new_attribution() -> Result<()> {
+fn a_restarted_writer_cannot_resume_an_abandoned_exchange() -> Result<()> {
     let tmp = tempdir()?;
     let mut writer = ConversationStore::open(tmp.path())?;
     let mut begin = ParsedCapture::new(ID, 0);
@@ -387,8 +392,9 @@ fn populated_store_requires_restoration_before_new_attribution() -> Result<()> {
     drop(writer);
     let mut writer = ConversationStore::open(tmp.path())?;
     let error = writer.apply(request(), None).unwrap_err();
-    assert!(error.to_string().contains("restoring"));
-    assert_eq!(count(&writer.store.db, "parsed_change"), 1);
+    assert!(error.to_string().contains("after exchange completion"));
+    assert_eq!(count(&writer.store.db, "parsed_change"), 2);
+    assert_eq!(count(&writer.store.db, "capture_issue"), 1);
     assert_eq!(count(&writer.store.db, "session"), 0);
     Ok(())
 }
@@ -437,7 +443,12 @@ fn context_must_match_the_target_occurrence() -> Result<()> {
     let mut capture = request();
     capture.inputs.insert(0, started());
     let mut tracker = ConversationTracker::default();
-    let (mut updates, _) = tracker.apply(&ID.to_string(), &capture.inputs, |_| unreachable!())?;
+    let (mut updates, _) = tracker.apply(
+        &ID.to_string(),
+        &capture.inputs,
+        |_, _| unreachable!(),
+        |_| unreachable!(),
+    )?;
     let entries = &mut updates[0].entries;
     entries[0].target_id = entries[1].target_id.clone();
     let tx = writer.store.db.transaction()?;
@@ -473,12 +484,18 @@ fn ambiguous_candidates_are_immutable_and_versions_are_checked_on_retry() -> Res
         "UPDATE parsed_change SET tracker_version=1,
             inputs_json=json_set(inputs_json, '$[0].unexpected', 1)",
     ] {
-        db.execute_batch(sql)?;
         let mut writer = ConversationStore::open(path)?;
+        db.execute_batch(sql)?;
         assert!(
             writer.record_issue(ID, 0, ambiguous(), None).is_err(),
             "{sql}"
         );
+        drop(writer);
+        assert!(ConversationStore::open(path).is_err(), "{sql}");
+        db.execute(
+            "UPDATE parsed_change SET parser_version=1, tracker_version=1",
+            [],
+        )?;
     }
     assert_eq!(count(&db, "capture_issue"), 1);
     assert_eq!(count(&db, "parsed_change"), 1);

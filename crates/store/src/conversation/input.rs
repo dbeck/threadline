@@ -252,7 +252,30 @@ impl<'a> BlobReferences<'a> {
         Ok(())
     }
 
-    fn call(&mut self, call: &'a Call) -> Result<()> {
+    pub(super) fn request(&mut self, request: &'a Request) -> Result<()> {
+        self.optional(&request.tools, request.tools_bytes)?;
+        self.optional(&request.params, None)?;
+        self.optional(&request.provider_context, request.provider_context_bytes)?;
+        self.optional(&request.extra_hash, None)?;
+        for message in &request.messages {
+            self.add(&message.content_hash, Some(message.bytes))?;
+            self.optional(&message.extra_hash, None)?;
+            for run in &message.runs {
+                self.add(&run.content_hash, Some(run.bytes))?;
+                self.optional(&run.extra_hash, None)?;
+            }
+            for block in &message.blocks {
+                self.add(&block.content_hash, Some(block.bytes))?;
+                self.optional(&block.extra_hash, None)?;
+            }
+            for call in &message.calls {
+                self.call(call)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn call(&mut self, call: &'a Call) -> Result<()> {
         self.add(&call.content_hash, Some(call.bytes))?;
         self.optional(&call.extra_hash, None)
     }
@@ -264,6 +287,20 @@ impl<'a> BlobReferences<'a> {
 }
 
 impl ParsedEvent {
+    pub(super) fn ts_us(&self) -> i64 {
+        match self {
+            Self::ExchangeStarted { ts_us, .. }
+            | Self::RequestComplete { ts_us, .. }
+            | Self::UpstreamResponded { ts_us, .. }
+            | Self::ToolCall { ts_us, .. }
+            | Self::ResponseBlock { ts_us, .. }
+            | Self::ResponseComplete { ts_us, .. }
+            | Self::ExchangeFinished { ts_us, .. }
+            | Self::UpstreamFailed { ts_us, .. }
+            | Self::CaptureIssue { ts_us, .. } => *ts_us,
+        }
+    }
+
     pub(super) fn check<'a>(&'a self, refs: &mut BlobReferences<'a>) -> Result<()> {
         match self {
             Self::ExchangeStarted { path, .. } => ensure!(
@@ -274,25 +311,7 @@ impl ParsedEvent {
                 request: Some(request),
                 ..
             } => {
-                refs.optional(&request.tools, request.tools_bytes)?;
-                refs.optional(&request.params, None)?;
-                refs.optional(&request.provider_context, request.provider_context_bytes)?;
-                refs.optional(&request.extra_hash, None)?;
-                for message in &request.messages {
-                    refs.add(&message.content_hash, Some(message.bytes))?;
-                    refs.optional(&message.extra_hash, None)?;
-                    for run in &message.runs {
-                        refs.add(&run.content_hash, Some(run.bytes))?;
-                        refs.optional(&run.extra_hash, None)?;
-                    }
-                    for block in &message.blocks {
-                        refs.add(&block.content_hash, Some(block.bytes))?;
-                        refs.optional(&block.extra_hash, None)?;
-                    }
-                    for call in &message.calls {
-                        refs.call(call)?;
-                    }
-                }
+                refs.request(request)?;
             }
             Self::ToolCall { call, .. } => refs.call(call)?,
             Self::ResponseBlock { block, .. } => refs.section(block)?,

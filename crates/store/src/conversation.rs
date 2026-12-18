@@ -1,3 +1,4 @@
+pub(crate) mod checkpoint;
 mod events;
 mod input;
 mod rows;
@@ -8,6 +9,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -25,7 +27,10 @@ use tracker::ConversationTracker;
 pub struct ConversationStore {
     store: Store,
     failed: bool,
-    tracker: Option<ConversationTracker>,
+    tracker: ConversationTracker,
+    position: i64,
+    last_checkpoint: Instant,
+    dirty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -63,9 +68,16 @@ pub struct ParsedCapture<'a> {
 
 impl<'a> ParsedCapture<'a> {
     pub fn new(exchange_id: Uuid, sequence: u64) -> Self {
+        Self::from_source(
+            exchange_id,
+            raw::event_id(&exchange_id.to_string(), sequence),
+        )
+    }
+
+    fn from_source(exchange_id: Uuid, source_key: String) -> Self {
         Self {
             exchange_id,
-            source_key: raw::event_id(&exchange_id.to_string(), sequence),
+            source_key,
             inputs: Vec::new(),
             issues: Vec::new(),
             content: Vec::new(),
@@ -307,6 +319,13 @@ impl<'a> ParsedCapture<'a> {
             ],
         )?;
         let position = tx.last_insert_rowid();
+        ensure!(
+            tx.execute(
+                "UPDATE meta SET value=?1 WHERE key='parsed_change_head'",
+                [position.to_string()]
+            )? == 1,
+            "missing parsed change position"
+        );
         for update in updates {
             rows::write_rows(tx, exchange, update)?;
         }
@@ -343,18 +362,44 @@ impl CaptureIssue {
 impl ConversationStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let store = Store::open_writer(root.as_ref(), schema::Writer::Conversation)?;
-        let populated: bool = store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM parsed_change) OR EXISTS(SELECT 1 FROM session)
-             OR EXISTS(SELECT 1 FROM turn) OR EXISTS(SELECT 1 FROM step)
-             OR EXISTS(SELECT 1 FROM section) OR EXISTS(SELECT 1 FROM context_entry)",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(Self {
+        let (mut tracker, saved) = checkpoint::load(&store.db)?;
+        let position = checkpoint::replay(&store, &mut tracker, saved)?;
+        let mut writer = Self {
             store,
             failed: false,
-            tracker: (!populated).then(ConversationTracker::default),
-        })
+            tracker,
+            position,
+            last_checkpoint: Instant::now(),
+            dirty: position != saved,
+        };
+        let unfinished = writer.tracker.unfinished();
+        for (id, ts_us) in unfinished {
+            let mut capture =
+                ParsedCapture::from_source(raw::parse_exchange_id(&id)?, format!("recovery:{id}"));
+            capture.issue(CaptureIssue {
+                ts_us,
+                stage: "recovery",
+                kind: IssueKind::Interrupted,
+                detail: "exchange interrupted before completion",
+                candidates: Vec::new(),
+            });
+            writer.apply(capture, None)?;
+        }
+        Ok(writer)
+    }
+
+    /// Close explicitly to receive any error saving the final checkpoint.
+    pub fn close(mut self) -> Result<()> {
+        ensure!(!self.failed, "conversation writer failed");
+        self.save_on_close()
+    }
+
+    fn save_on_close(&mut self) -> Result<()> {
+        if self.dirty && !self.tracker.has_open_blocks() {
+            self.dirty = false;
+            checkpoint::save(&self.store.db, &self.tracker, self.position)?;
+        }
+        Ok(())
     }
 
     /// Record an exchange that could not be parsed or attributed. The diagnostic
@@ -394,9 +439,8 @@ impl ConversationStore {
     ) -> Result<(Option<i64>, Vec<ModelEvent>)> {
         raw::validate_exchange_id(capture.exchange_id)?;
         let exchange = capture.exchange_id.to_string();
-        if let Some(tracker) = &self.tracker {
-            tracker.resolve_identity(&exchange, &mut capture.inputs);
-        }
+        self.tracker
+            .resolve_identity(&exchange, &mut capture.inputs);
         capture.check_issues()?;
         let store = &mut self.store;
         let existing = capture.existing(&store.db)?;
@@ -410,27 +454,23 @@ impl ConversationStore {
             return Ok((None, Vec::new()));
         }
         let content = capture.content_by_hash();
-        let updates = if capture
-            .inputs
-            .iter()
-            .all(|input| matches!(input, ParsedEvent::CaptureIssue { .. }))
-        {
-            Vec::new()
-        } else {
-            let tracker = self
-                .tracker
-                .as_mut()
-                .context("cannot resume attribution without restoring the populated store")?;
-            let (updates, issues) =
-                tracker.apply(&exchange, &capture.inputs, |hash| match content.get(hash) {
-                    Some((_, bytes)) => Ok(std::str::from_utf8(bytes)?.to_owned()),
-                    None => Ok(String::from_utf8(store.get(hash)?)?),
-                })?;
-            for issue in issues {
-                capture.issue(issue);
-            }
-            updates
-        };
+        let (updates, issues) = self.tracker.apply(
+            &exchange,
+            &capture.inputs,
+            |id, _| {
+                Ok(capture
+                    .issues
+                    .iter()
+                    .any(|(key, issue)| key == id && matches!(issue.kind, IssueKind::Interrupted)))
+            },
+            |hash| match content.get(hash) {
+                Some((_, bytes)) => Ok(std::str::from_utf8(bytes)?.to_owned()),
+                None => Ok(String::from_utf8(store.get(hash)?)?),
+            },
+        )?;
+        for issue in issues {
+            capture.issue(issue);
+        }
         capture.check_content(store, &content, &updates, false)?;
         let raw_blob = match &raw {
             Some(event) => event.publish(store, sync_blob)?,
@@ -457,11 +497,29 @@ impl ConversationStore {
         if let Some(event) = raw {
             event.insert(&tx, raw_blob.as_ref())?;
         }
+        let due = self.last_checkpoint.elapsed() >= checkpoint::INTERVAL;
+        if let Some(position) = position {
+            self.position = position;
+            self.dirty = true;
+            if due && !self.tracker.has_open_blocks() {
+                checkpoint::save(&tx, &self.tracker, position)?;
+                self.dirty = false;
+                self.last_checkpoint = Instant::now();
+            }
+        }
         tx.commit()?;
         let mut events = Vec::new();
         for update in updates {
             update.events(&mut events);
         }
         Ok((position, events))
+    }
+}
+
+impl Drop for ConversationStore {
+    fn drop(&mut self) {
+        if !self.failed && !std::thread::panicking() {
+            let _ = self.save_on_close();
+        }
     }
 }

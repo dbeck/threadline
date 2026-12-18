@@ -11,6 +11,6 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 sha2 = "0.11"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 uuid = "1"
 unicode-normalization = "0.1"

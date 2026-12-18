@@ -2,6 +2,7 @@ use super::*;
 use ModelEventKind::*;
 
 mod compaction;
+mod restart;
 mod tools;
 
 struct Fixture {
@@ -475,8 +476,12 @@ fn applying_the_stored_inputs_in_memory_reconstructs_the_next_decision() -> Resu
         answer(&mut first, "answer");
         let events = f.write(first)?;
         let mut replay = ConversationTracker::default();
-        let (updates, _) =
-            replay.apply(&ID.to_string(), &inputs(f.db(), 1)?, |_| unreachable!())?;
+        let (updates, _) = replay.apply(
+            &ID.to_string(),
+            &inputs(f.db(), 1)?,
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        )?;
         assert_eq!(count(f.db(), "parsed_change"), 1);
         assert_eq!(updates[0].steps[0].step_id, events[0].root_id());
         let next = exchange(
@@ -485,7 +490,12 @@ fn applying_the_stored_inputs_in_memory_reconstructs_the_next_decision() -> Resu
             Some("h"),
             &[("user", "start"), ("assistant", "answer"), ("user", "next")],
         );
-        let (updates, _) = replay.apply(&OTHER.to_string(), &next.inputs, |_| unreachable!())?;
+        let (updates, _) = replay.apply(
+            &OTHER.to_string(),
+            &next.inputs,
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        )?;
         let expected = f.write(next)?;
         let mut actual = vec![];
         for update in updates {

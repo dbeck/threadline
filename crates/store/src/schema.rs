@@ -6,6 +6,8 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, types::Value};
 use tempfile::NamedTempFile;
 
+use crate::conversation::checkpoint;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Writer {
     Store,
@@ -75,26 +77,14 @@ fn create(db: &mut Connection, writer: Writer) -> Result<()> {
     }
     if writer == Writer::Conversation {
         tx.execute_batch(include_str!("conversation.sql"))?;
+        tx.execute("INSERT INTO meta VALUES ('parsed_change_head', '0')", [])?;
         tx.execute(
             "INSERT INTO checkpoint VALUES (1, 1, 0, 0, ?1)",
-            [serde_json::to_vec(&initial_state())?],
+            [checkpoint::initial_state()?],
         )?;
     }
     tx.commit()?;
     Ok(())
-}
-
-fn initial_state() -> serde_json::Value {
-    serde_json::json!({
-        "parser_version": 1,
-        "tracker_version": 1,
-        "tracker": {
-            "sessions": {}, "turns": {}, "exchanges": {}, "steps": {}, "sections": {},
-            "threads": {}, "harness_sessions": {}, "harness_of": {}, "adoptions": {},
-            "history_turns": {}, "calls": [], "sessions_made": 0
-        },
-        "provider_blocks": {}
-    })
 }
 
 fn check_writer(db: &Connection, writer: Writer) -> Result<()> {
@@ -109,17 +99,20 @@ fn check_writer(db: &Connection, writer: Writer) -> Result<()> {
     }
     check_format(db, writer)?;
     if writer == Writer::Conversation {
-        let state: Vec<u8> = db
+        // Counting catches gaps. The independent head also catches a missing final change.
+        let valid: bool = db
             .query_row(
-                "SELECT state FROM checkpoint WHERE id=1 AND format=1 AND last_change_seq=0",
-                [],
-                |row| row.get(0),
+                "SELECT last_change_seq BETWEEN 0 AND head
+                 AND (last_change_seq > 0 OR state = ?1)
+                 AND head = (SELECT count(*) FROM parsed_change)
+                 AND CAST(head AS TEXT) = (SELECT value FROM meta WHERE key='parsed_change_head')
+             FROM checkpoint, (SELECT COALESCE(MAX(change_seq), 0) AS head FROM parsed_change)
+             WHERE id=1 AND format=1",
+                [checkpoint::initial_state()?],
+                |r| r.get(0),
             )
             .context("missing or incompatible conversation checkpoint")?;
-        ensure!(
-            serde_json::from_slice::<serde_json::Value>(&state)? == initial_state(),
-            "invalid initial conversation checkpoint"
-        );
+        ensure!(valid, "invalid checkpoint or incomplete parsed changes");
     }
     Ok(())
 }

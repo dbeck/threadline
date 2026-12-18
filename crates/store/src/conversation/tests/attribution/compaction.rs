@@ -1,10 +1,10 @@
 use super::*;
 
-const ANSWER: &str = "## Goal\nCompact the history.";
+pub(super) const ANSWER: &str = "## Goal\nCompact the history.";
 const SUMMARY: &str = "The conversation history before this point was compacted into the following summary:\n<summary>\n## Goal\nCompact the history.\n</summary>";
 const PROMPT: &str = "<conversation>\nthe older talk\n</conversation>\n\nUpdate the summary.";
 
-fn compaction(n: u64) -> ParsedCapture<'static> {
+pub(super) fn compaction(n: u64) -> ParsedCapture<'static> {
     let mut capture = exchange(n, "c2", None, &[("user", PROMPT)]);
     capture.content.push(("block", b"\nthe older talk"));
     let message = &mut request_of(&mut capture).messages[0];
@@ -18,7 +18,7 @@ fn compaction(n: u64) -> ParsedCapture<'static> {
     capture
 }
 
-fn carrying(n: u64) -> ParsedCapture<'static> {
+pub(super) fn carrying(n: u64) -> ParsedCapture<'static> {
     let mut capture = exchange(
         n,
         "c3",

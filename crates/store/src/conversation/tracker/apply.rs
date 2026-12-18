@@ -26,11 +26,25 @@ impl ConversationTracker {
         &mut self,
         id: &str,
         inputs: &[ParsedEvent],
+        mut interrupted: impl FnMut(&str, i64) -> Result<bool>,
         mut text: impl FnMut(&str) -> Result<String>,
     ) -> Result<(Vec<ConversationUpdate>, Vec<CaptureIssue>)> {
         let mut updates = Vec::new();
         let mut issues = Vec::new();
         for input in inputs {
+            if let Some(exchange) = self.exchanges.get(id)
+                && exchange.last_open_input_us.is_none()
+            {
+                ensure!(
+                    matches!(
+                        input,
+                        ParsedEvent::ExchangeFinished { .. }
+                            | ParsedEvent::UpstreamFailed { .. }
+                            | ParsedEvent::CaptureIssue { .. }
+                    ),
+                    "input after exchange completion"
+                );
+            }
             match input {
                 ParsedEvent::ExchangeStarted {
                     connection_id,
@@ -83,7 +97,7 @@ impl ConversationTracker {
                     // evidence unchanged for retries and ordered replay.
                     let mut effective = request.as_ref().clone();
                     updates.push(self.request(id, &mut effective, &summaries, *ts_us));
-                    if let Some(correlation) = effective.correlation
+                    if let Some(correlation) = &effective.correlation
                         && correlation.status == "ambiguous"
                     {
                         issues.push(CaptureIssue {
@@ -91,8 +105,13 @@ impl ConversationTracker {
                             kind: IssueKind::Ambiguous,
                             stage: "correlation",
                             detail: "multiple attribution candidates",
-                            candidates: correlation.candidates,
+                            candidates: correlation.candidates.clone(),
                         });
+                    }
+                    if effective.thread.is_some()
+                        && let Some(exchange) = self.exchanges.get_mut(id)
+                    {
+                        exchange.thread_request = Some(Box::new(effective));
                     }
                 }
                 ParsedEvent::UpstreamResponded {
@@ -129,8 +148,25 @@ impl ConversationTracker {
                     served_model,
                     usage,
                     outcome,
+                    provider_message,
                     ..
                 } => {
+                    let request = self.finish_exchange(id);
+                    if *outcome == ResponseOutcome::Complete
+                        && finish_reason.as_deref() != Some("refusal")
+                        && let Some(response) = response_id.as_ref().filter(|id| !id.is_empty())
+                        && let (Some(request), Some(message)) = (request, provider_message)
+                    {
+                        // Keep the assistant suffix by blob reference, including signed blocks.
+                        self.threads
+                            .entry(response.clone())
+                            .or_default()
+                            .push(ThreadAnchor {
+                                exchange_id: id.to_owned(),
+                                request,
+                                provider_message: message.clone(),
+                            });
+                    }
                     let sections = self.take_sections(id, sections);
                     let completion = ResponseCompletion {
                         response_id: response_id.clone(),
@@ -148,22 +184,51 @@ impl ConversationTracker {
                 | ParsedEvent::UpstreamFailed {
                     ts_us, sections, ..
                 } => {
-                    let sections = self.take_sections(id, sections);
-                    if !sections.is_empty() {
-                        updates.push(self.response(
-                            id,
-                            sections,
-                            ResponseCompletion::default(),
-                            *ts_us,
-                            &mut text,
-                        )?);
+                    if let Some(update) = self.finish_partial(id, sections, *ts_us, &mut text)? {
+                        updates.push(update);
                     }
                 }
-                ParsedEvent::RequestComplete { request: None, .. }
-                | ParsedEvent::CaptureIssue { .. } => {}
+                ParsedEvent::CaptureIssue { issue_id, ts_us } => {
+                    if interrupted(issue_id, *ts_us)?
+                        && let Some(update) = self.finish_partial(id, &[], *ts_us, &mut text)?
+                    {
+                        updates.push(update);
+                    }
+                }
+                ParsedEvent::RequestComplete { request: None, .. } => {}
             }
         }
+        // The writer appends correlation diagnostics to the end of the change.
+        if let Some(exchange) = self.exchanges.get_mut(id)
+            && exchange.last_open_input_us.is_some()
+            && let Some(last) = inputs.last()
+        {
+            exchange.last_open_input_us =
+                Some(issues.last().map_or_else(|| last.ts_us(), |i| i.ts_us));
+        }
         Ok((updates, issues))
+    }
+
+    fn finish_exchange(&mut self, id: &str) -> Option<Box<Request>> {
+        let exchange = self.exchanges.get_mut(id)?;
+        exchange.last_open_input_us = None;
+        exchange.thread_request.take()
+    }
+
+    fn finish_partial(
+        &mut self,
+        id: &str,
+        recorded: &[Section],
+        ts_us: i64,
+        text: &mut impl FnMut(&str) -> Result<String>,
+    ) -> Result<Option<ConversationUpdate>> {
+        self.finish_exchange(id);
+        let sections = self.take_sections(id, recorded);
+        if sections.is_empty() {
+            return Ok(None);
+        }
+        self.response(id, sections, ResponseCompletion::default(), ts_us, text)
+            .map(Some)
     }
 
     fn take_sections(&mut self, id: &str, recorded: &[Section]) -> Vec<Section> {

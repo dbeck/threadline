@@ -1,6 +1,11 @@
 use super::*;
 
-fn invoke(capture: &mut ParsedCapture<'static>, id: &str, index: i64, content: &'static str) {
+pub(super) fn invoke(
+    capture: &mut ParsedCapture<'static>,
+    id: &str,
+    index: i64,
+    content: &'static str,
+) {
     let mut tool = call(index, id);
     tool.content_hash = blobs::hash(content.as_bytes());
     tool.bytes = content.len() as i64;
@@ -11,7 +16,7 @@ fn invoke(capture: &mut ParsedCapture<'static>, id: &str, index: i64, content: &
     });
 }
 
-fn result(capture: &mut ParsedCapture<'static>, id: &str, output: &'static str) {
+pub(super) fn result(capture: &mut ParsedCapture<'static>, id: &str, output: &'static str) {
     capture.content.push(("tool_output", output.as_bytes()));
     request_of(capture).messages.push(RequestMessage {
         tool_call_id: Some(id.into()),

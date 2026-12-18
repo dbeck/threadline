@@ -10,15 +10,18 @@ use super::input::*;
 use super::rows::*;
 use crate::ids;
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Protocol {
     OpenAi,
     Anthropic,
     Raw,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HistoryEntry {
     kind: String,
     id: String,
@@ -26,6 +29,8 @@ struct HistoryEntry {
     is_message: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Session {
     id: String,
     started_ts_us: i64,
@@ -37,11 +42,15 @@ struct Session {
     history: Vec<HistoryEntry>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ActiveSideTurn {
     turn_id: String,
     prompt: Vec<(String, String)>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Exchange {
     id: String,
     connection_id: Option<String>,
@@ -53,20 +62,26 @@ struct Exchange {
     ts_us: i64,
     // Source timestamps can tie. Replay sees starts in the same writer order.
     start_order: usize,
+    // A transport exchange can end while the turn still awaits a tool result.
+    last_open_input_us: Option<i64>,
     pending: Vec<Call>,
+    thread_request: Option<Box<Request>>,
+    #[serde(skip)]
     blocks: BTreeMap<usize, Section>,
     protocol: Protocol,
     thread: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RequestHeaders {
     user_agent: Option<String>,
     sdk_fingerprint: Option<String>,
     retry_count: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResponseHeaders {
     provider_request_id: Option<String>,
     lb_request_id: Option<String>,
@@ -83,6 +98,8 @@ struct ResponseCompletion {
     finish_reason: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Turn {
     turn_id: String,
     session_id: String,
@@ -105,7 +122,8 @@ const TURN_SIDE: &str = "side";
 const END_SUPERSEDED: &str = "superseded";
 const END_SESSION_END: &str = "session_end";
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CallTarget {
     session_id: String,
     step_id: String,
@@ -113,21 +131,104 @@ struct CallTarget {
     answered: bool,
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadAnchor {
+    exchange_id: String,
+    request: Box<Request>,
+    provider_message: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ConversationTracker {
     sessions: HashMap<String, Session>,
     turns: HashMap<String, Turn>,
     exchanges: HashMap<String, Exchange>,
     steps: HashMap<String, (String, String)>,
+    sections: super::checkpoint::EmptyMap,
+    threads: HashMap<String, Vec<ThreadAnchor>>,
     harness_sessions: HashMap<String, String>,
     harness_of: HashMap<String, String>,
     adoptions: HashMap<String, Vec<(String, Vec<String>)>>,
     history_turns: HashMap<String, String>,
+    #[serde(with = "call_pairs")]
     calls: HashMap<(Protocol, String), Vec<CallTarget>>,
     sessions_made: u64,
 }
 
+// JSON object keys cannot represent the (protocol, provider ID) pair.
+mod call_pairs {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    type Calls = HashMap<(Protocol, String), Vec<CallTarget>>;
+
+    pub(super) fn serialize<S: Serializer>(
+        calls: &Calls,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(calls.iter())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Calls, D::Error> {
+        let pairs = Vec::<((Protocol, String), Vec<CallTarget>)>::deserialize(deserializer)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
 impl ConversationTracker {
+    pub(super) fn has_open_blocks(&self) -> bool {
+        self.exchanges
+            .values()
+            .any(|exchange| !exchange.blocks.is_empty())
+    }
+
+    pub(super) fn unfinished(&self) -> Vec<(String, i64)> {
+        let mut open: Vec<_> = self
+            .exchanges
+            .values()
+            .filter_map(|e| {
+                e.last_open_input_us
+                    .map(|time| (e.start_order, e.id.clone(), time))
+            })
+            .collect();
+        open.sort_by_key(|(order, _, _)| *order);
+        open.into_iter().map(|(_, id, time)| (id, time)).collect()
+    }
+
+    pub(super) fn model_counts(&self) -> (i64, i64, i64) {
+        (
+            self.sessions.len() as i64,
+            self.turns.len() as i64,
+            self.steps.len() as i64,
+        )
+    }
+
+    pub(super) fn checkpoint_references(&self) -> Result<BlobReferences<'_>> {
+        let mut refs = BlobReferences::default();
+        for session in self.sessions.values() {
+            for entry in &session.history {
+                refs.add(&entry.hash, None)?;
+            }
+        }
+        for exchange in self.exchanges.values() {
+            for call in &exchange.pending {
+                refs.call(call)?;
+            }
+            if let Some(request) = &exchange.thread_request {
+                refs.request(request)?;
+            }
+        }
+        for anchor in self.threads.values().flatten() {
+            refs.request(&anchor.request)?;
+            refs.add(&anchor.provider_message, None)?;
+        }
+        Ok(refs)
+    }
+
     fn exchange_started(
         &mut self,
         exchange_id: &str,
@@ -149,6 +250,8 @@ impl ConversationTracker {
                 response_headers: ResponseHeaders::default(),
                 ts_us,
                 start_order: self.exchanges.len(),
+                last_open_input_us: Some(ts_us),
+                thread_request: None,
                 pending: Vec::new(),
                 protocol,
                 blocks: BTreeMap::new(),
