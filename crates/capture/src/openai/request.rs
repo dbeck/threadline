@@ -1,13 +1,11 @@
 use serde::Deserialize;
-use serde_json::{Map, Value, value::RawValue};
-use threadline_store::canonical::{call, canonical};
+use serde_json::{Value, value::RawValue};
+use threadline_store::canonical::canonical;
 use threadline_store::conversation::{
-    Block, Call, HarnessIdentity, ParsedCapture, Request, RequestMessage, Run,
+    Block, HarnessIdentity, ParsedCapture, Request, RequestMessage, Run,
 };
 
-use super::text;
-
-type Fields = Map<String, Value>;
+use super::{Fields, call::ToolCallDraft, store_extras, store_fields, text};
 
 #[derive(Deserialize)]
 struct OpenAiRequest {
@@ -24,7 +22,7 @@ struct OpenAiRequest {
 struct OpenAiMessage {
     role: String,
     content: Option<Box<RawValue>>,
-    tool_calls: Option<Vec<Fields>>,
+    tool_calls: Option<Vec<ToolCallDraft>>,
     tool_call_id: Option<String>,
     #[serde(flatten)]
     fields: Fields,
@@ -72,10 +70,6 @@ pub(super) fn split(
         .as_deref()
         .and_then(HarnessIdentity::from_cache_key);
     Some((request, identity))
-}
-
-fn store_fields(capture: &mut ParsedCapture, kind: &str, fields: Fields) -> Option<String> {
-    (!fields.is_empty()).then(|| capture.add_content(kind, Value::Object(fields).to_string()))
 }
 
 fn message(capture: &mut ParsedCapture, mut message: OpenAiMessage) -> Option<RequestMessage> {
@@ -147,50 +141,13 @@ fn message(capture: &mut ParsedCapture, mut message: OpenAiMessage) -> Option<Re
             ..Default::default()
         });
     }
-    for (index, fields) in calls.into_iter().enumerate() {
-        result.calls.push(tool_call(capture, index, fields)?);
+    for (ordinal, draft) in calls.into_iter().enumerate() {
+        let index = draft.index(ordinal);
+        let (mut call, extra) = draft.store(capture, index)?;
+        call.extra_hash = store_extras(capture, extra);
+        result.calls.push(call);
     }
     Some(result)
-}
-
-fn tool_call(capture: &mut ParsedCapture, ordinal: usize, mut fields: Fields) -> Option<Call> {
-    let Value::String(provider_id) = fields.remove("id")? else {
-        return None;
-    };
-    let Value::Object(mut function) = fields.remove("function")? else {
-        return None;
-    };
-    let Value::String(name) = function.remove("name")? else {
-        return None;
-    };
-    let Value::String(arguments) = function.remove("arguments")? else {
-        return None;
-    };
-    let index = match fields.remove("index") {
-        Some(index) => index.as_i64()?,
-        None => ordinal as i64,
-    };
-    if provider_id.trim().is_empty() || name.trim().is_empty() || index < 0 {
-        return None;
-    }
-    let provider_type = match fields.remove("type") {
-        Some(Value::String(kind)) => Some(kind),
-        None => None,
-        _ => return None,
-    };
-    if !function.is_empty() {
-        fields.insert("function".into(), Value::Object(function));
-    }
-    let content = call(&name, &arguments);
-    Some(Call {
-        provider_id,
-        index,
-        name,
-        provider_type,
-        bytes: content.len() as i64,
-        content_hash: capture.add_content("call", content),
-        extra_hash: store_fields(capture, "extra", fields),
-    })
 }
 
 fn content_of(raw: Box<RawValue>, fields: &mut Fields) -> Option<(String, bool)> {

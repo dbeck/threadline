@@ -50,6 +50,10 @@ impl ContentEncoding {
         Ok(Self { tokens })
     }
 
+    pub(crate) fn is_identity(&self) -> bool {
+        self.tokens.iter().all(|token| token == "identity")
+    }
+
     pub fn normalized(&self) -> Option<String> {
         (!self.tokens.is_empty()).then(|| self.tokens.join(", "))
     }
@@ -62,8 +66,7 @@ impl ContentEncoding {
         status: Option<u16>,
         mut destination: Destination<'a>,
     ) -> Result<Destination<'a>> {
-        let bodyless =
-            status.is_some_and(|code| method == "HEAD" || matches!(code, 100..=199 | 204 | 304));
+        let bodyless = status.is_some_and(|code| bodyless(method, code));
         for token in &self.tokens {
             let coding = match token.as_str() {
                 "identity" => continue,
@@ -83,6 +86,10 @@ impl ContentEncoding {
         }
         Ok(destination)
     }
+}
+
+pub(crate) fn bodyless(method: &str, status: u16) -> bool {
+    method == "HEAD" || matches!(status, 100..=199 | 204 | 304)
 }
 
 enum Coding {

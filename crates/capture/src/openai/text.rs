@@ -127,3 +127,74 @@ pub(super) fn blocks(content: &str) -> Vec<(&'static str, &str)> {
         .map(|(_, kind, text)| (kind, text))
         .collect()
 }
+
+// A delimiter or a Markdown backtick run can straddle any two provider deltas.
+#[derive(Default)]
+pub(super) struct InlineSplitter {
+    in_think: bool,
+    code_ticks: Option<usize>,
+    pending: String,
+}
+
+impl InlineSplitter {
+    fn kind(&self) -> &'static str {
+        if self.in_think {
+            "InlineThinking"
+        } else {
+            "Prose"
+        }
+    }
+
+    pub fn take_pending(&mut self) -> Option<(&'static str, String)> {
+        (!self.pending.is_empty()).then(|| (self.kind(), std::mem::take(&mut self.pending)))
+    }
+
+    pub fn split(&mut self, text: &str) -> Vec<(&'static str, String)> {
+        let mut buffer = std::mem::take(&mut self.pending);
+        buffer.push_str(text);
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        let mut pos = 0;
+        while pos < buffer.len() {
+            let rest = &buffer[pos..];
+            if !self.in_think && rest.starts_with('`') {
+                let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+                if ticks == rest.len() {
+                    break;
+                }
+                if self.code_ticks == Some(ticks) {
+                    self.code_ticks = None;
+                } else if self.code_ticks.is_none() {
+                    self.code_ticks = Some(ticks);
+                }
+                pos += ticks;
+                continue;
+            }
+            if self.code_ticks.is_none() && rest.starts_with('<') {
+                let tag = if rest.starts_with("<think>") {
+                    "<think>"
+                } else if rest.starts_with("</think>") {
+                    "</think>"
+                } else if "<think>".starts_with(rest) || "</think>".starts_with(rest) {
+                    break;
+                } else {
+                    pos += 1;
+                    continue;
+                };
+                if start < pos {
+                    pieces.push((self.kind(), buffer[start..pos].to_owned()));
+                }
+                self.in_think = tag == "<think>";
+                pos += tag.len();
+                start = pos;
+                continue;
+            }
+            pos += rest.chars().next().unwrap().len_utf8();
+        }
+        if start < pos {
+            pieces.push((self.kind(), buffer[start..pos].to_owned()));
+        }
+        self.pending.push_str(&buffer[pos..]);
+        pieces
+    }
+}

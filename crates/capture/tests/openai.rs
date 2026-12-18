@@ -1,5 +1,7 @@
 #[path = "../../../tests/encoding.rs"]
 mod encoding;
+#[path = "openai/response.rs"]
+mod response;
 
 use std::fs;
 use std::time::{Duration, UNIX_EPOCH};
