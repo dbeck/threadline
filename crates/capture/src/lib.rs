@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::{Value, json};
-use threadline_store::{CaptureStore, EventBlob, EventRecord};
+use threadline_store::{CaptureStore, EventBlob, EventRecord, raw};
 use threadline_transport::events::{
     BodySummary, ContentHeaders, EventKind, EventReceiver, Failure, TransportEvent,
 };
@@ -73,31 +73,31 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
             path,
             content_headers,
         } => (
-            "raw_request_started",
+            raw::REQUEST_STARTED,
             json!({"method": method.as_str(), "path": path, "content_headers": headers(content_headers)}),
             None,
         ),
         RequestChunk { offset, bytes } => (
-            "raw_request_chunk",
+            raw::REQUEST_CHUNK,
             json!({"offset": offset, "bytes": bytes.len()}),
             Some(bytes),
         ),
-        RequestComplete { bytes } => ("raw_request_complete", json!({"bytes": bytes}), None),
+        RequestComplete { bytes } => (raw::REQUEST_COMPLETE, json!({"bytes": bytes}), None),
         ResponseStarted {
             status,
             content_headers,
         } => (
-            "raw_response_started",
+            raw::RESPONSE_STARTED,
             json!({"status": status.as_u16(), "content_headers": headers(content_headers)}),
             None,
         ),
         ResponseChunk { offset, bytes } => (
-            "raw_response_chunk",
+            raw::RESPONSE_CHUNK,
             json!({"offset": offset, "bytes": bytes.len()}),
             Some(bytes),
         ),
         Completed { status, body } => (
-            "raw_completed",
+            raw::COMPLETED,
             json!({"status": status.as_u16(), "body": body_summary(body)}),
             None,
         ),
@@ -107,7 +107,7 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
             proxy_status,
             body,
         } => (
-            "raw_failed",
+            raw::FAILED,
             json!({
                 "cause": cause_name(*cause),
                 "provider_status": provider_status.map(|s| s.as_u16()),

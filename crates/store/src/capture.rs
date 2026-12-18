@@ -4,9 +4,9 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value};
-use uuid::{Uuid, Variant, Version};
+use uuid::Uuid;
 
-use crate::Store;
+use crate::{Store, raw};
 
 pub struct EventRecord<'a> {
     pub exchange_id: Uuid,
@@ -39,13 +39,9 @@ impl CaptureStore {
         mut event: EventRecord<'_>,
         sync: fn(&Path, &Path) -> Result<()>,
     ) -> Result<()> {
-        ensure!(
-            event.exchange_id.get_variant() == Variant::RFC4122
-                && event.exchange_id.get_version() == Some(Version::SortRand),
-            "raw capture requires a UUIDv7 exchange ID"
-        );
+        raw::validate_exchange_id(event.exchange_id)?;
         let exchange_id = event.exchange_id.to_string();
-        let id = format!("{exchange_id}:{:020}", event.sequence);
+        let id = raw::event_id(&exchange_id, event.sequence);
         event
             .payload
             .insert("sequence".into(), event.sequence.into());

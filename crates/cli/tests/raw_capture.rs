@@ -143,21 +143,97 @@ struct Evidence {
     chunk: Option<Vec<u8>>,
 }
 
-fn evidence(root: &Path, path: &str) -> Result<Vec<Evidence>> {
+fn exchange(root: &Path, command: &str) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--store").arg(root).args(["exchange", command]);
+    cmd
+}
+
+fn listed(root: &Path, path: &str) -> Result<Vec<String>> {
+    let output = exchange(root, "list").output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    String::from_utf8(output.stdout)?
+        .lines()
+        .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
+        .find(|fields| fields[3] == path)
+        .with_context(|| format!("no exchange for {path}"))
+}
+
+fn check_content(
+    root: &Path,
+    id: &str,
+    direction: &str,
+    expected: &[u8],
+    complete: bool,
+) -> Result<()> {
+    let mut cmd = exchange(root, "content");
+    cmd.args(["--exchange-id", id, "--direction", direction]);
+    let output = cmd.output()?;
+    if complete {
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected);
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains(direction));
+        let partial = cmd.arg("--allow-partial").output()?;
+        assert!(partial.status.success(), "{partial:?}");
+        assert_eq!(partial.stdout, expected);
+        assert_eq!(
+            String::from_utf8(partial.stderr)?,
+            format!("exchange {id} {direction} body is incomplete; returning observed prefix\n")
+        );
+    }
+    Ok(())
+}
+
+fn inspect_exchange(root: &Path, path: &str) -> Result<Vec<Evidence>> {
     let db = db(root)?;
     let store = Store::open(root)?;
+    let summary = listed(root, path)?;
+    assert_eq!(summary.len(), 11);
+    let id = &summary[0];
+    let shown = exchange(root, "show")
+        .args(["--exchange-id", id])
+        .output()?;
+    ensure!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert!(shown.stderr.is_empty());
+    let output = String::from_utf8(shown.stdout)?;
+    let mut lines = output.lines();
     let mut stmt = db.prepare(
-        "SELECT type, payload, blobs FROM event WHERE exchange_id=(
-            SELECT exchange_id FROM event WHERE type='raw_request_started'
-            AND json_extract(payload,'$.path')=?1
-        ) ORDER BY event_id COLLATE BINARY",
+        "SELECT type, payload, blobs, event_id, ts_us FROM event
+         WHERE exchange_id=?1 ORDER BY event_id COLLATE BINARY",
     )?;
-    let mut rows = stmt.query([path])?;
+    let mut rows = stmt.query([id])?;
     let mut records = Vec::new();
     while let Some(row) = rows.next()? {
         let payload: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
         let refs: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let ts_us: i64 = row.get(4)?;
+        if records.is_empty() {
+            assert_eq!(summary[1], ts_us.to_string());
+            assert_eq!(summary[2], payload["method"]);
+            assert_eq!(summary[3], payload["path"]);
+        }
         assert_eq!(payload["sequence"], json!(records.len()));
+        let line: Value = serde_json::from_str(lines.next().context("missing event")?)?;
+        assert_eq!(
+            line,
+            json!({
+                "event_id": row.get::<_, String>(3)?, "exchange_id": id, "sequence": records.len(),
+                "ts_us": ts_us, "type": row.get::<_, String>(0)?, "payload": payload, "blobs": refs
+            })
+        );
         let chunk = refs["chunk"]
             .as_str()
             .map(|hash| store.get(hash))
@@ -168,7 +244,30 @@ fn evidence(root: &Path, path: &str) -> Result<Vec<Evidence>> {
             chunk,
         });
     }
-    ensure!(!records.is_empty(), "no events for {path}");
+    assert!(lines.next().is_none());
+    let end = records.last().context("no events")?;
+    let outcome = match end.kind.as_str() {
+        "raw_completed" => "completed",
+        "raw_failed" => "failed",
+        _ => "interrupted",
+    };
+    assert_eq!(summary[4], outcome);
+    assert_eq!(summary[5], end.payload["cause"].as_str().unwrap_or("-"));
+    let provider = records.iter().find(|e| e.kind == "raw_response_started");
+    let status = |value: &Value| value.as_u64().map_or_else(|| "-".into(), |n| n.to_string());
+    assert_eq!(
+        summary[6],
+        provider.map_or_else(|| "-".into(), |e| status(&e.payload["status"]))
+    );
+    assert_eq!(summary[7], status(&end.payload["proxy_status"]));
+    let request = body(&records, "raw_request_chunk");
+    let response = body(&records, "raw_response_chunk");
+    let uploaded = records.iter().any(|e| e.kind == "raw_request_complete");
+    assert_eq!(summary[8], request.len().to_string());
+    assert_eq!(summary[9], response.len().to_string());
+    assert_eq!(summary[10], if uploaded { "yes" } else { "no" });
+    check_content(root, id, "request", &request, uploaded)?;
+    check_content(root, id, "response", &response, outcome == "completed")?;
     Ok(records)
 }
 
@@ -219,7 +318,7 @@ async fn capture_binary_exchange() -> Result<()> {
     }
     assert_eq!(response, gzip);
     proxy.stop().await?;
-    let records = evidence(&root, "/data")?;
+    let records = inspect_exchange(&root, "/data")?;
     assert_eq!(body(&records, "raw_request_chunk"), request);
     assert_eq!(body(&records, "raw_response_chunk"), gzip);
     assert_eq!(records.last().unwrap().kind, "raw_completed");
@@ -286,6 +385,9 @@ async fn interrupted_capture_preserves_its_prefix_and_restarts() -> Result<()> {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
             .await?;
         wait_for(root, "raw_response_chunk").await?;
+        let active = listed(root, "/interrupted")?;
+        assert_eq!(active[4], "interrupted");
+        check_content(root, &active[0], "response", b"abc", false)?;
         proxy.child.kill().await?;
         drop(upstream);
         drop(origin);
@@ -295,10 +397,10 @@ async fn interrupted_capture_preserves_its_prefix_and_restarts() -> Result<()> {
             .await?;
         assert!(headers(&mut client).await?.starts_with("HTTP/1.1 502"));
         proxy.stop().await?;
-        let rows = evidence(root, "/interrupted")?;
+        let rows = inspect_exchange(root, "/interrupted")?;
         assert_eq!(body(&rows, "raw_response_chunk"), b"abc");
         assert_eq!(rows.last().unwrap().kind, "raw_response_chunk");
-        let rows = evidence(root, "/refused")?;
+        let rows = inspect_exchange(root, "/refused")?;
         let failure = rows.last().unwrap();
         assert_eq!(failure.kind, "raw_failed");
         assert_eq!(failure.payload["cause"], "upstream_connect");
@@ -398,7 +500,7 @@ async fn early_replies_preserve_the_upload_disposition() -> Result<()> {
             assert_eq!(client.read_u8().await?, b'x');
             drop(client);
             proxy.stop().await?;
-            let rows = evidence(root.path(), "/early")?;
+            let rows = inspect_exchange(root.path(), "/early")?;
             let end = rows.last().unwrap();
             assert_eq!(end.kind, "raw_completed");
             assert_eq!(end.payload["status"], 413);
@@ -478,7 +580,7 @@ async fn distinguishes_provider_502_truncation_disconnect_and_rejection() -> Res
             ("/disconnect", "downstream_cancelled"),
             ("/reject", "unsupported_request"),
         ] {
-            let rows = evidence(root.path(), path)?;
+            let rows = inspect_exchange(root.path(), path)?;
             let end = rows.last().unwrap();
             assert_eq!(end.kind, "raw_failed");
             assert_eq!(end.payload["cause"], cause);
@@ -490,13 +592,13 @@ async fn distinguishes_provider_502_truncation_disconnect_and_rejection() -> Res
                 assert_eq!(body(&rows, "raw_response_chunk"), b"x");
             }
         }
-        let head = evidence(root.path(), "/head")?;
+        let head = inspect_exchange(root.path(), "/head")?;
         assert!(
             head.iter()
                 .any(|r| r.payload["content_headers"]["content_length"] == 42)
         );
         assert_eq!(head.last().unwrap().payload["body"]["response_bytes"], 0);
-        let provider = evidence(root.path(), "/provider")?;
+        let provider = inspect_exchange(root.path(), "/provider")?;
         assert_eq!(provider.last().unwrap().kind, "raw_completed");
         assert_eq!(provider.last().unwrap().payload["status"], 502);
         Ok(())
@@ -523,7 +625,7 @@ async fn a_shutdown_deadline_drains_its_terminal_event() -> Result<()> {
         let output = proxy.child.wait_with_output().await?;
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8(output.stderr)?.contains("deadline"));
-        let rows = evidence(root.path(), "/grace")?;
+        let rows = inspect_exchange(root.path(), "/grace")?;
         assert_eq!(rows.last().unwrap().payload["cause"], "shutdown_deadline");
         Ok(())
     })
@@ -547,7 +649,7 @@ async fn a_stalled_tls_handshake_records_the_local_deadline() -> Result<()> {
         let _stalled = origin.accept().await?;
         assert!(headers(&mut client).await?.starts_with("HTTP/1.1 504"));
         proxy.stop().await?;
-        let rows = evidence(root.path(), "/tls")?;
+        let rows = inspect_exchange(root.path(), "/tls")?;
         let end = &rows.last().unwrap().payload;
         assert_eq!(end["cause"], "connect_timeout");
         assert_eq!(end["proxy_status"], 504);
@@ -615,7 +717,7 @@ async fn pause_and_resume_capture() -> Result<()> {
     stop.send(()).unwrap();
     server.await??;
     writer.await??;
-    let rows = evidence(root.path(), "/paused")?;
+    let rows = inspect_exchange(root.path(), "/paused")?;
     assert_eq!(body(&rows, "raw_request_chunk"), b"abc");
     assert_eq!(rows.last().unwrap().payload["status"], 204);
     Ok(())
@@ -661,7 +763,7 @@ async fn interleaved_exchanges_keep_independent_sequences_and_offsets() -> Resul
         for (path, request, response) in
             [("/first", b"ab".as_slice(), b"1"), ("/second", b"z", b"2")]
         {
-            let rows = evidence(root.path(), path)?;
+            let rows = inspect_exchange(root.path(), path)?;
             assert_eq!(body(&rows, "raw_request_chunk"), request);
             assert_eq!(body(&rows, "raw_response_chunk"), response);
             assert_eq!(rows.last().unwrap().kind, "raw_completed");

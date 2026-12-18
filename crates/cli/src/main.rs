@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 
+mod exchange;
 mod proxy;
 
 #[derive(Parser)]
@@ -29,6 +30,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum CaptureCommand {
+    /// Inspect recorded HTTP exchanges.
+    #[command(subcommand)]
+    Exchange(exchange::ExchangeCommand),
     #[command(subcommand)]
     Store(StoreCommand),
     #[command(subcommand)]
@@ -95,6 +99,7 @@ enum TurnCommand {
 
 fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCode> {
     match command {
+        CaptureCommand::Exchange(command) => exchange::run(&store, command)?,
         CaptureCommand::Store(StoreCommand::Verify) => {
             let report = threadline_store::verify(store)?;
             if report.problems.is_empty() {

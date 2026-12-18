@@ -49,6 +49,36 @@ body. For one exchange, order rows by `event_id` to recover observation
 order. A recorded prefix without a terminal event has an unknown outcome.
 Ctrl-C drains the writer before exit. A storage failure stops the proxy.
 
+## Inspect raw exchanges
+
+List the 20 newest exchanges in a raw capture. Use `--limit N` to change
+the number of rows. You can run these commands while the proxy is recording.
+
+```sh
+target/debug/threadline --store ./capture exchange list
+```
+
+The tab-separated fields are exchange ID, start time in Unix microseconds,
+method, path, outcome, failure cause, provider status, proxy status, request
+bytes, response bytes, and whether the upload completed. A dash marks an
+absent value. An exchange is `interrupted` when the reader sees no terminal
+event yet, including while a request is still in flight.
+
+Copy the first field into `--exchange-id`. The first command prints the full
+recorded events as JSON Lines in sequence order. The second writes the
+verified response body, preserving compression and binary data. Use
+`--direction request` for the upload.
+
+```sh
+target/debug/threadline --store ./capture exchange show --exchange-id 01930000-0000-7000-8000-000000000001
+target/debug/threadline --store ./capture exchange content --exchange-id 01930000-0000-7000-8000-000000000001 --direction response > response.bin
+```
+
+A complete upload remains readable after a failed response. For an incomplete
+body, `exchange content` exits with code 1 and empty stdout. Add
+`--allow-partial` to retrieve the observed prefix with a warning on stderr.
+The reader checks every selected chunk before sending bytes to stdout.
+
 ## Verify a capture
 
 To check a completed or copied capture, run the built executable from the

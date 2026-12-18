@@ -4,6 +4,7 @@ mod blobs;
 mod capture;
 mod context;
 mod lock;
+pub mod raw;
 mod reference;
 mod schema;
 mod section;
@@ -13,6 +14,10 @@ mod verify;
 
 pub use capture::{CaptureStore, EventBlob, EventRecord};
 pub use context::{ContextEntry, TurnContext, turn_context_by_id};
+pub use raw::{
+    RawDirection, RawEvent, RawExchangeSummary, RawOutcome, list_raw_exchanges,
+    raw_exchange_events, write_raw_exchange_content,
+};
 pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};
 pub use step::{
     TurnStep, TurnSteps, list_step_references, read_step_content, turn_steps_by_id,
@@ -79,7 +84,7 @@ impl Store {
         let relative = blobs::relative_path(&hash)?;
         let path = self.root.join("blobs").join(&relative);
         let size = i64::try_from(bytes.len())?;
-        let indexed_size = self.indexed_size(&hash, &relative)?;
+        let indexed_size = indexed_size(&self.db, &hash, &relative)?;
         if let Some(indexed) = indexed_size {
             ensure!(indexed == size, "size mismatch in blob index for {hash}");
             blobs::read(&path, &hash, size)?;
@@ -98,22 +103,23 @@ impl Store {
     }
 
     pub fn get(&self, hash: &str) -> Result<Vec<u8>> {
-        let relative = blobs::relative_path(hash)?;
-        let size = self
-            .indexed_size(hash, &relative)?
-            .with_context(|| format!("unregistered blob {hash}"))?;
-        blobs::read(&self.root.join("blobs").join(relative), hash, size)
+        read_blob(&self.db, &self.root, hash)
     }
+}
 
-    fn indexed_size(&self, hash: &str, relative: &str) -> Result<Option<i64>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT bytes, codec, path FROM blob WHERE hash = ?1")?;
-        let mut rows = statement.query([hash])?;
-        rows.next()?
-            .map(|row| checked_size(row, relative))
-            .transpose()
-    }
+fn read_blob(db: &Connection, root: &Path, hash: &str) -> Result<Vec<u8>> {
+    let relative = blobs::relative_path(hash)?;
+    let size =
+        indexed_size(db, hash, &relative)?.with_context(|| format!("unregistered blob {hash}"))?;
+    blobs::read(&root.join("blobs").join(relative), hash, size)
+}
+
+fn indexed_size(db: &Connection, hash: &str, relative: &str) -> Result<Option<i64>> {
+    let mut statement = db.prepare_cached("SELECT bytes, codec, path FROM blob WHERE hash = ?1")?;
+    let mut rows = statement.query([hash])?;
+    rows.next()?
+        .map(|row| checked_size(row, relative))
+        .transpose()
 }
 
 fn checked_size(row: &Row<'_>, relative: &str) -> Result<i64> {
