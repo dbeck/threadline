@@ -1,21 +1,22 @@
 use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
     COMPLETED, FAILED, REQUEST_CHUNK, REQUEST_COMPLETE, REQUEST_STARTED, RESPONSE_CHUNK,
-    RESPONSE_STARTED, RawEvent, RawExchangeSummary, RawOutcome,
+    RESPONSE_STARTED, RawContentHeaders, RawEvent, RawExchangeSummary, RawOutcome,
 };
 use crate::blobs;
 
 impl RawExchangeSummary {
-    pub(super) fn start(event: &RawEvent) -> Result<Self> {
+    pub(super) fn start(event: &RawEvent) -> Result<(Self, RawContentHeaders)> {
         ensure!(
             event.type_name == REQUEST_STARTED,
             "expected a request start"
         );
         ensure!(event.blobs.is_empty(), "unexpected request start blobs");
         let payload = &event.payload;
-        validate_headers(&payload["content_headers"])?;
+        let headers = RawContentHeaders::parse(&payload["content_headers"])?;
         let method = text(&payload["method"], "method")?;
         let path = match payload.get("path").context("missing request path")? {
             Value::Null => None,
@@ -25,20 +26,23 @@ impl RawExchangeSummary {
                 Some(path)
             }
         };
-        Ok(Self {
-            exchange_id: event.exchange_id.clone(),
-            started_ts_us: event.ts_us,
-            method,
-            path,
-            outcome: RawOutcome::Interrupted,
-            provider_status: None,
-            request_bytes: 0,
-            response_bytes: 0,
-            request_complete: false,
-        })
+        Ok((
+            Self {
+                exchange_id: event.exchange_id.clone(),
+                started_ts_us: event.ts_us,
+                method,
+                path,
+                outcome: RawOutcome::Interrupted,
+                provider_status: None,
+                request_bytes: 0,
+                response_bytes: 0,
+                request_complete: false,
+            },
+            headers,
+        ))
     }
 
-    pub(super) fn observe(&mut self, event: &RawEvent) -> Result<()> {
+    pub(super) fn observe(&mut self, event: &RawEvent) -> Result<Option<RawContentHeaders>> {
         ensure!(
             self.outcome == RawOutcome::Interrupted,
             "event after terminal"
@@ -63,8 +67,9 @@ impl RawExchangeSummary {
             }
             RESPONSE_STARTED => {
                 ensure!(self.provider_status.is_none(), "duplicate response start");
-                validate_headers(&payload["content_headers"])?;
+                let headers = RawContentHeaders::parse(&payload["content_headers"])?;
                 self.provider_status = Some(status(&payload["status"])?);
+                return Ok(Some(headers));
             }
             RESPONSE_CHUNK => {
                 ensure!(
@@ -77,7 +82,7 @@ impl RawExchangeSummary {
             REQUEST_STARTED => bail!("duplicate request start"),
             _ => bail!("unknown raw event type"),
         }
-        Ok(())
+        Ok(None)
     }
 
     fn finish(&mut self, kind: &str, payload: &Value) -> Result<()> {
@@ -159,32 +164,16 @@ fn optional_status(payload: &Value, field: &str) -> Result<Option<u16>> {
     }
 }
 
-fn validate_headers(headers: &Value) -> Result<()> {
-    fn header(value: &Value) -> bool {
-        match value {
-            Value::String(_) => true,
-            Value::Array(bytes) => bytes.iter().all(|b| b.as_u64().is_some_and(|n| n <= 255)),
-            _ => false,
-        }
+impl RawContentHeaders {
+    fn parse(headers: &Value) -> Result<Self> {
+        let field = |name: &str| headers.get(name).with_context(|| format!("missing {name}"));
+        Ok(Self {
+            content_type: Option::deserialize(field("content_type")?)
+                .context("invalid content type")?,
+            content_encoding: Vec::deserialize(field("content_encoding")?)
+                .context("invalid content encoding")?,
+            content_length: Option::deserialize(field("content_length")?)
+                .context("invalid content length")?,
+        })
     }
-
-    let content_type = headers
-        .get("content_type")
-        .context("missing content type")?;
-    ensure!(
-        content_type.is_null() || header(content_type),
-        "invalid content type"
-    );
-    let encodings = headers["content_encoding"]
-        .as_array()
-        .context("missing content encodings")?;
-    ensure!(encodings.iter().all(header), "invalid content encoding");
-    let length = headers
-        .get("content_length")
-        .context("missing content length")?;
-    ensure!(
-        length.is_null() || length.is_u64(),
-        "invalid content length"
-    );
-    Ok(())
 }

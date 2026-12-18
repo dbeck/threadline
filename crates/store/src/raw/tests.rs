@@ -44,7 +44,7 @@ fn snapshot_pins_both_events_and_blob_registrations() -> Result<()> {
     start(&mut store)?;
     snapshot(root.path(), |db| {
         append_chunk(&mut store, 1)?;
-        let summary = scan(db, &ID.to_string(), |_| Ok(()))?;
+        let summary = scan(db, &ID.to_string(), |_, _, _| Ok(()))?;
         assert_eq!(summary.request_bytes, 0);
         assert!(read_blob(db, root.path(), &crate::blobs::hash(b"x")).is_err());
         Ok(())
@@ -163,5 +163,95 @@ fn rejects_inconsistent_lifecycle_and_terminal_fields() -> Result<()> {
     });
     store.append(late)?;
     assert!(raw_exchange_events(root.path(), ID).is_err());
+    Ok(())
+}
+
+#[test]
+fn both_content_passes_see_the_same_headers_and_prefix_during_append() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = CaptureStore::open(root.path())?;
+    start(&mut store)?;
+    append_chunk(&mut store, 1)?;
+    let mut calls = 0;
+    let mut bytes = Vec::new();
+    let complete = write_raw_exchange_content_with(
+        root.path(),
+        ID,
+        RawDirection::Request,
+        true,
+        &mut bytes,
+        |method, status, headers, output| {
+            assert_eq!(method, "POST");
+            assert_eq!(status, None);
+            assert!(headers.content_encoding.is_empty());
+            calls += 1;
+            if calls == 1 {
+                append_chunk(&mut store, 2)?;
+                store.append(record(3, REQUEST_COMPLETE, json!({"bytes": 2})))?;
+            }
+            Ok(Box::new(output))
+        },
+    )?;
+    assert!(!complete);
+    assert_eq!(calls, 2);
+    assert_eq!(bytes, b"x");
+    bytes.clear();
+    assert!(write_raw_exchange_content(
+        root.path(),
+        ID,
+        RawDirection::Request,
+        false,
+        &mut bytes
+    )?);
+    assert_eq!(bytes, b"xx");
+    Ok(())
+}
+
+#[test]
+fn finish_errors_stop_verification_or_fail_after_output() -> Result<()> {
+    struct FailOnFinish<'a>(&'a mut dyn Write);
+    impl Write for FailOnFinish<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl ContentWriter for FailOnFinish<'_> {
+        fn finish(self: Box<Self>) -> io::Result<()> {
+            Err(io::Error::other("failed to finish"))
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let mut store = CaptureStore::open(root.path())?;
+    start(&mut store)?;
+    append_chunk(&mut store, 1)?;
+    store.append(record(2, REQUEST_COMPLETE, json!({"bytes": 1})))?;
+    for (fail_pass, expected) in [(1, b"".as_slice()), (2, b"x")] {
+        let mut bytes = Vec::new();
+        let mut calls = 0;
+        let error = write_raw_exchange_content_with(
+            root.path(),
+            ID,
+            RawDirection::Request,
+            false,
+            &mut bytes,
+            |_, _, _, output| {
+                calls += 1;
+                if calls == fail_pass {
+                    Ok(Box::new(FailOnFinish(output)))
+                } else {
+                    Ok(Box::new(output))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.root_cause().to_string(), "failed to finish");
+        assert_eq!(calls, fail_pass);
+        assert_eq!(bytes, expected);
+    }
     Ok(())
 }

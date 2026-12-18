@@ -15,8 +15,9 @@ mod verify;
 pub use capture::{CaptureStore, EventBlob, EventRecord};
 pub use context::{ContextEntry, TurnContext, turn_context_by_id};
 pub use raw::{
-    RawDirection, RawEvent, RawExchangeSummary, RawOutcome, list_raw_exchanges,
-    raw_exchange_events, write_raw_exchange_content,
+    ContentWriter, RawContentHeaders, RawDirection, RawEvent, RawExchangeSummary, RawHeaderValue,
+    RawOutcome, list_raw_exchanges, raw_exchange_events, write_raw_exchange_content,
+    write_raw_exchange_content_with,
 };
 pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};
 pub use step::{

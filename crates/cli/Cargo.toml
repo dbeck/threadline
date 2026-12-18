@@ -7,7 +7,9 @@ description = "Command-line tools for Threadline captures"
 
 [dependencies]
 anyhow = "1"
+brotli = "9.1.3"
 clap = { version = "4", features = ["derive"] }
+flate2 = "1.1.11"
 http = "1"
 serde_json = "1"
 threadline-capture = { path = "../capture" }
@@ -15,6 +17,7 @@ threadline-store = { path = "../store" }
 threadline-transport = { path = "../transport" }
 tokio = { version = "1", features = ["net", "rt", "macros", "signal", "sync"] }
 uuid = "1"
+zstd = "0.14.5"
 
 [dev-dependencies]
 rusqlite = "0.43"

@@ -1,3 +1,5 @@
+mod decode;
+
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -5,7 +7,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use threadline_store::raw::{
     RawDirection, RawExchangeSummary, RawOutcome, list_raw_exchanges, parse_exchange_id,
-    raw_exchange_events, write_raw_exchange_content,
+    raw_exchange_events, write_raw_exchange_content, write_raw_exchange_content_with,
 };
 use uuid::Uuid;
 
@@ -27,7 +29,10 @@ pub(super) enum ExchangeCommand {
         exchange_id: Uuid,
         #[arg(long, value_name = "request|response")]
         direction: RawDirection,
-        /// Return the recorded prefix when this body is incomplete.
+        /// Remove HTTP content encodings, including stacked encodings.
+        #[arg(long)]
+        decode: bool,
+        /// Return an incomplete body. Decoding still requires complete encoded streams.
         #[arg(long)]
         allow_partial: bool,
     },
@@ -51,19 +56,33 @@ pub(super) fn run(store: &Path, command: ExchangeCommand) -> Result<()> {
             exchange_id,
             direction,
             allow_partial,
+            decode,
         } => {
-            let complete = write_raw_exchange_content(
-                store,
-                exchange_id,
-                direction,
-                allow_partial,
-                &mut stdout,
-            )?;
+            let complete = if decode {
+                write_raw_exchange_content_with(
+                    store,
+                    exchange_id,
+                    direction,
+                    allow_partial,
+                    &mut stdout,
+                    decode::writer,
+                )?
+            } else {
+                write_raw_exchange_content(
+                    store,
+                    exchange_id,
+                    direction,
+                    allow_partial,
+                    &mut stdout,
+                )?
+            };
+            stdout.flush()?;
             if !complete {
                 eprintln!(
                     "exchange {exchange_id} {direction} body is incomplete; returning observed prefix"
                 );
             }
+            return Ok(());
         }
     }
     stdout.flush()?;

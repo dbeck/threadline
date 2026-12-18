@@ -15,6 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command as AsyncCommand};
 use tokio::time::{sleep, timeout};
 
+#[path = "common/encoding.rs"]
+mod encoding;
+use encoding::encode;
+
 const BIN: &str = env!("CARGO_BIN_EXE_threadline");
 
 struct Proxy {
@@ -170,8 +174,10 @@ fn check_content(
     direction: &str,
     expected: &[u8],
     complete: bool,
+    flags: &[&str],
 ) -> Result<()> {
     let mut cmd = exchange(root, "content");
+    cmd.args(flags);
     cmd.args(["--exchange-id", id, "--direction", direction]);
     let output = cmd.output()?;
     if complete {
@@ -266,8 +272,8 @@ fn inspect_exchange(root: &Path, path: &str) -> Result<Vec<Evidence>> {
     assert_eq!(summary[8], request.len().to_string());
     assert_eq!(summary[9], response.len().to_string());
     assert_eq!(summary[10], if uploaded { "yes" } else { "no" });
-    check_content(root, id, "request", &request, uploaded)?;
-    check_content(root, id, "response", &response, outcome == "completed")?;
+    check_content(root, id, "request", &request, uploaded, &[])?;
+    check_content(root, id, "response", &response, outcome == "completed", &[])?;
     Ok(records)
 }
 
@@ -319,6 +325,14 @@ async fn capture_binary_exchange() -> Result<()> {
     assert_eq!(response, gzip);
     proxy.stop().await?;
     let records = inspect_exchange(&root, "/data")?;
+    check_content(
+        &root,
+        &listed(&root, "/data")?[0],
+        "response",
+        b"",
+        true,
+        &["--decode"],
+    )?;
     assert_eq!(body(&records, "raw_request_chunk"), request);
     assert_eq!(body(&records, "raw_response_chunk"), gzip);
     assert_eq!(records.last().unwrap().kind, "raw_completed");
@@ -387,7 +401,8 @@ async fn interrupted_capture_preserves_its_prefix_and_restarts() -> Result<()> {
         wait_for(root, "raw_response_chunk").await?;
         let active = listed(root, "/interrupted")?;
         assert_eq!(active[4], "interrupted");
-        check_content(root, &active[0], "response", b"abc", false)?;
+        check_content(root, &active[0], "response", b"abc", false, &[])?;
+        check_content(root, &active[0], "response", b"abc", false, &["--decode"])?;
         proxy.child.kill().await?;
         drop(upstream);
         drop(origin);
@@ -401,6 +416,14 @@ async fn interrupted_capture_preserves_its_prefix_and_restarts() -> Result<()> {
         assert_eq!(body(&rows, "raw_response_chunk"), b"abc");
         assert_eq!(rows.last().unwrap().kind, "raw_response_chunk");
         let rows = inspect_exchange(root, "/refused")?;
+        check_content(
+            root,
+            &listed(root, "/refused")?[0],
+            "response",
+            b"",
+            false,
+            &["--decode"],
+        )?;
         let failure = rows.last().unwrap();
         assert_eq!(failure.kind, "raw_failed");
         assert_eq!(failure.payload["cause"], "upstream_connect");
@@ -768,6 +791,154 @@ async fn interleaved_exchanges_keep_independent_sequences_and_offsets() -> Resul
             assert_eq!(body(&rows, "raw_response_chunk"), response);
             assert_eq!(rows.last().unwrap().kind, "raw_completed");
         }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn decodes_captured_uploads_and_responses_without_changing_evidence() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::start(root, &format!("http://{}", origin.local_addr()?), true).await?;
+        let request = b"request\0\xff";
+        let response = b"\x80response\n";
+        let mut cases = Vec::new();
+        for encodings in [
+            &["identity"][..],
+            &["gzip"],
+            &["x-gzip"],
+            &["deflate"],
+            &["br"],
+            &["zstd"],
+            &["gzip, br"],
+            &["gzip", "br"],
+        ] {
+            let encoded = |bytes: &[u8]| {
+                encodings
+                    .iter()
+                    .flat_map(|field| field.split(", "))
+                    .fold(bytes.to_vec(), |body, coding| encode(coding, &body))
+            };
+            let upload = encoded(request);
+            let reply = encoded(response);
+            let path = format!("/encoded-{}", cases.len());
+            let mut fields = String::from("Connection: close\r\n");
+            for value in encodings {
+                fields.push_str(&format!("Content-Encoding: {value}\r\n"));
+            }
+            let mut wire = format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\n{fields}Content-Length: {}\r\n\r\n",
+                upload.len()
+            )
+            .into_bytes();
+            wire.extend_from_slice(&upload);
+            let mut client = proxy.request(&wire).await?;
+            let mut upstream = peer(&origin).await?;
+            let mut forwarded = vec![0; upload.len()];
+            upstream.read_exact(&mut forwarded).await?;
+            assert_eq!(forwarded, upload);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\n{fields}Content-Length: {}\r\n\r\n",
+                reply.len()
+            );
+            upstream.get_mut().write_all(head.as_bytes()).await?;
+            upstream.get_mut().write_all(&reply).await?;
+            headers(&mut client).await?;
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await?;
+            assert_eq!(received, reply);
+            cases.push((path, upload, reply));
+        }
+        proxy.stop().await?;
+        let before = exchange(root, "list").output()?.stdout;
+        for (path, upload, reply) in cases {
+            let id = &listed(root, &path)?[0];
+            let show = || exchange(root, "show").args(["--exchange-id", id]).output();
+            let original = show()?;
+            assert!(original.status.success());
+            for (direction, raw, plain) in [
+                ("request", upload, request.as_slice()),
+                ("response", reply, response.as_slice()),
+            ] {
+                check_content(root, id, direction, plain, true, &["--decode"])?;
+                check_content(root, id, direction, &raw, true, &[])?;
+            }
+            assert_eq!(original.stdout, show()?.stdout);
+        }
+        assert_eq!(before, exchange(root, "list").output()?.stdout);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn bodyless_responses_need_no_compressed_frame() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::start(root, &format!("http://{}", origin.local_addr()?), true).await?;
+        for (method, status, length) in [
+            ("HEAD", "200 OK", "Content-Length: 42\r\n"),
+            ("GET", "304 Not Modified", "Content-Length: 42\r\n"),
+            ("GET", "204 No Content", ""),
+        ] {
+            let path = &status[..3];
+            let wire = format!("{method} /{path} HTTP/1.1\r\nHost: x\r\nIf-None-Match: \"v\"\r\nConnection: close\r\n\r\n");
+            let mut client = proxy.request(wire.as_bytes()).await?;
+            let mut upstream = peer(&origin).await?;
+            let reply = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Encoding: gzip\r\n{length}\r\n");
+            upstream.get_mut().write_all(reply.as_bytes()).await?;
+            assert!(headers(&mut client).await?.starts_with(&format!("HTTP/1.1 {status}")));
+            assert_eq!(client.read(&mut [0]).await?, 0);
+        }
+        proxy.stop().await?;
+        for path in ["/200", "/304", "/204"] {
+            let records = inspect_exchange(root, path)?;
+            let start = records.iter().find(|e| e.kind == "raw_response_started").unwrap();
+            let fields = &start.payload["content_headers"];
+            assert_eq!(fields["content_encoding"], json!(["gzip"]));
+            assert_eq!(fields["content_length"], if path == "/204" {Value::Null} else {json!(42)});
+            check_content(root, &listed(root, path)?[0], "response", b"", true, &["--decode"])?;
+        }
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn valid_gzip_prefix_still_requires_transport_opt_in() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::start(root, &format!("http://{}", origin.local_addr()?), true).await?;
+        let mut client = proxy
+            .request(b"POST /prefix HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
+            .await?;
+        let mut upstream = peer(&origin).await?;
+        upstream.read_exact(&mut [0; 3]).await?;
+        let gzip = encode("gzip", b"first member");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gzip.len() + 1
+        );
+        upstream.get_mut().write_all(head.as_bytes()).await?;
+        upstream.get_mut().write_all(&gzip).await?;
+        headers(&mut client).await?;
+        let mut received = vec![0; gzip.len()];
+        client.read_exact(&mut received).await?;
+        assert_eq!(received, gzip);
+        wait_for(root, "raw_response_chunk").await?;
+        let id = &listed(root, "/prefix")?[0];
+        check_content(root, id, "response", b"first member", false, &["--decode"])?;
+        drop(upstream);
+        wait_for(root, "raw_failed").await?;
+        proxy.stop().await?;
+        check_content(root, id, "response", b"first member", false, &["--decode"])?;
+        check_content(root, id, "request", b"abc", true, &["--decode"])?;
         Ok(())
     })
     .await?

@@ -74,10 +74,24 @@ target/debug/threadline --store ./capture exchange show --exchange-id 01930000-0
 target/debug/threadline --store ./capture exchange content --exchange-id 01930000-0000-7000-8000-000000000001 --direction response > response.bin
 ```
 
+Add `--decode` to remove HTTP content encodings from either direction.
+The reader supports `identity`, `gzip` (including `x-gzip` and concatenated
+members), zlib-wrapped `deflate`, `br`, and `zstd`. It removes stacked
+encodings in reverse order, including across repeated headers. Output can
+still be binary.
+
+```sh
+target/debug/threadline --store ./capture exchange content --exchange-id 01930000-0000-7000-8000-000000000001 --direction response --decode > decoded.bin
+```
+
 A complete upload remains readable after a failed response. For an incomplete
 body, `exchange content` exits with code 1 and empty stdout. Add
 `--allow-partial` to retrieve the observed prefix with a warning on stderr.
 The reader checks every selected chunk before sending bytes to stdout.
+With `--decode`, it also verifies the entire encoding chain first. An
+unsupported coding, truncated stream or bad checksum leaves stdout empty
+even with `--allow-partial`. Omit `--decode` to inspect the captured bytes.
+An output error can leave a prefix in the destination.
 
 ## Verify a capture
 

@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use threadline_store::{CaptureStore, EventBlob, EventRecord, Store};
 use uuid::Uuid;
 
+#[path = "common/encoding.rs"]
+mod encoding;
+use encoding::encode;
+
 const BIN: &str = env!("CARGO_BIN_EXE_threadline");
 const ID: &str = "01930000-0000-7000-8000-000000000001";
 const NEWER: &str = "01930000-0000-7000-8000-000000000002";
@@ -63,6 +67,10 @@ fn append(
 }
 
 fn start(store: &mut CaptureStore, id: &str) -> Result<()> {
+    start_with_encodings(store, id, json!(["identity", [254], "gzip"]))
+}
+
+fn start_with_encodings(store: &mut CaptureStore, id: &str, encodings: Value) -> Result<()> {
     append(
         store,
         id,
@@ -73,7 +81,7 @@ fn start(store: &mut CaptureStore, id: &str) -> Result<()> {
             "path": "/messages",
             "content_headers": {
                 "content_type": [255, 65],
-                "content_encoding": ["identity", [254], "gzip"],
+                "content_encoding": encodings,
                 "content_length": null
             }
         }),
@@ -207,6 +215,15 @@ fn distinguishes_usage_lookup_and_eligibility_errors_without_creating_a_store() 
         ],
         &["content", "--exchange-id", ID, "--direction", "both"],
         &["content", "--exchange-id", ID],
+        &["list", "--decode"],
+        &[
+            "content",
+            "--exchange-id",
+            ID,
+            "--direction",
+            "request",
+            "--decode=true",
+        ],
     ] {
         fails(exchange(&absent, args), 2);
     }
@@ -310,7 +327,14 @@ fn corrupt_last_chunk_never_leaks_a_prefix() -> Result<()> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let file = root.join("blobs").join(&path);
+    db.execute(
+        "UPDATE event SET payload=json_set(payload,'$.content_headers.content_encoding',json('[]'))
+         WHERE type='raw_request_started'",
+        [],
+    )?;
+    assert_eq!(success(decoded_request(root, false)), b"abcabcxyz");
     std::fs::write(&file, b"bad")?;
+    fails(decoded_request(root, true), 1);
     fails(request(root), 1);
     std::fs::remove_file(&file)?;
     fails(request(root), 1);
@@ -326,5 +350,135 @@ fn corrupt_last_chunk_never_leaks_a_prefix() -> Result<()> {
     db.execute("DELETE FROM blob WHERE hash=?1", [&hash])?;
     fails(request(root), 1);
     assert!(!success(exchange(root, &["show", "--exchange-id", ID])).is_empty());
+    Ok(())
+}
+
+fn decoded_request(root: &Path, partial: bool) -> Output {
+    let mut args = vec![
+        "content",
+        "--exchange-id",
+        ID,
+        "--direction",
+        "request",
+        "--decode",
+    ];
+    if partial {
+        args.push("--allow-partial");
+    }
+    exchange(root, &args)
+}
+
+fn upload(root: &Path, fields: Value, body: &[u8], complete: bool) -> Result<()> {
+    let mut store = CaptureStore::open(root)?;
+    start_with_encodings(&mut store, ID, fields)?;
+    let mut sequence = 1;
+    for (index, chunk) in body.chunks(7).enumerate() {
+        append(
+            &mut store,
+            ID,
+            sequence,
+            "raw_request_chunk",
+            json!({"offset": index * 7, "bytes": chunk.len()}),
+            Some(chunk),
+        )?;
+        sequence += 1;
+    }
+    if complete {
+        append(
+            &mut store,
+            ID,
+            sequence,
+            "raw_request_complete",
+            json!({"bytes": body.len()}),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_encodings_only_affect_decoding_of_the_selected_body() -> Result<()> {
+    for field in [
+        json!("unknown"),
+        json!("gzip;q=1"),
+        json!("g zip"),
+        json!("\"gzip\""),
+        json!([255]),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        upload(tmp.path(), json!([field]), b"raw", true)?;
+        assert_eq!(success(request(tmp.path())), b"raw");
+        let output = decoded_request(tmp.path(), false);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Content-Encoding"));
+        fails(output, 1);
+        let args = [
+            "content",
+            "--exchange-id",
+            ID,
+            "--direction",
+            "response",
+            "--decode",
+            "--allow-partial",
+        ];
+        let response = exchange(tmp.path(), &args);
+        assert!(response.status.success());
+        assert!(response.stdout.is_empty());
+        assert!(String::from_utf8(response.stderr)?.contains("response body is incomplete"));
+    }
+    Ok(())
+}
+
+#[test]
+fn late_codec_errors_leave_stdout_empty_even_with_partial_opt_in() -> Result<()> {
+    let data = b"data before the broken trailer".repeat(1000);
+    let mut corrupt = encode("gzip", &data);
+    let crc = corrupt.len() - 8;
+    corrupt[crc] ^= 1;
+    let mut cases = vec![
+        ("gzip, br", encode("br", &corrupt)),
+        ("gzip", corrupt),
+        ("gzip", b"invalid magic".to_vec()),
+        ("gzip", Vec::new()),
+    ];
+    for coding in ["gzip", "deflate", "br", "zstd"] {
+        let mut bytes = encode(coding, &data);
+        bytes.pop();
+        cases.push((coding, bytes));
+    }
+    for (coding, bytes) in cases {
+        let tmp = tempfile::tempdir()?;
+        upload(tmp.path(), json!([coding]), &bytes, true)?;
+        assert_eq!(success(request(tmp.path())), bytes);
+        for partial in [false, true] {
+            fails(decoded_request(tmp.path(), partial), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_upload_requires_both_opt_in_and_a_complete_stream() -> Result<()> {
+    let mut encoded = encode("gzip", b"observed");
+    let tmp = tempfile::tempdir()?;
+    upload(tmp.path(), json!(["gzip"]), &encoded, false)?;
+    fails(decoded_request(tmp.path(), false), 1);
+    let partial = decoded_request(tmp.path(), true);
+    assert!(partial.status.success());
+    assert_eq!(partial.stdout, b"observed");
+    assert_eq!(
+        String::from_utf8(partial.stderr)?,
+        format!("exchange {ID} request body is incomplete; returning observed prefix\n")
+    );
+    let broken = tempfile::tempdir()?;
+    upload(broken.path(), json!(["gzip"]), b"invalid magic", false)?;
+    let refused = decoded_request(broken.path(), false);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("request body is incomplete"));
+    fails(refused, 1);
+    fails(decoded_request(broken.path(), true), 1);
+
+    encoded.pop();
+    let truncated = tempfile::tempdir()?;
+    upload(truncated.path(), json!(["gzip"]), &encoded, false)?;
+    fails(decoded_request(truncated.path(), true), 1);
     Ok(())
 }

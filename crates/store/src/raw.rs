@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::{Uuid, Variant, Version};
 
@@ -34,6 +34,20 @@ pub struct RawEvent {
     pub type_name: String,
     pub payload: Value,
     pub blobs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RawHeaderValue {
+    Text(String),
+    Octets(Vec<u8>),
+}
+
+#[derive(Debug)]
+pub struct RawContentHeaders {
+    pub content_type: Option<RawHeaderValue>,
+    pub content_encoding: Vec<RawHeaderValue>,
+    pub content_length: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -125,7 +139,7 @@ pub fn list_raw_exchanges(root: impl AsRef<Path>, limit: i64) -> Result<Vec<RawE
                 parse_exchange_id(&id)?.to_string() == id,
                 "noncanonical exchange ID"
             );
-            let summary = scan(db, &id, |_| Ok(()))?;
+            let summary = scan(db, &id, |_, _, _| Ok(()))?;
             if (summaries.len() as i64) < limit {
                 summaries.push(summary);
             }
@@ -138,7 +152,7 @@ pub fn raw_exchange_events(root: impl AsRef<Path>, id: Uuid) -> Result<Vec<RawEv
     validate_exchange_id(id)?;
     snapshot(root.as_ref(), |db| {
         let mut events = Vec::new();
-        scan(db, &id.to_string(), |event| {
+        scan(db, &id.to_string(), |event, _, _| {
             events.push(event);
             Ok(())
         })?;
@@ -153,48 +167,115 @@ pub fn write_raw_exchange_content(
     id: Uuid,
     direction: RawDirection,
     allow_partial: bool,
+    output: impl Write,
+) -> Result<bool> {
+    write_raw_exchange_content_with(
+        root,
+        id,
+        direction,
+        allow_partial,
+        output,
+        |_, _, _, destination| Ok(Box::new(destination)),
+    )
+}
+
+pub trait ContentWriter: Write {
+    fn finish(self: Box<Self>) -> io::Result<()>;
+}
+
+impl ContentWriter for &mut dyn Write {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The factory wraps a sink on the verification pass and the caller's
+/// destination on the output pass. Both passes see the same exchange snapshot.
+pub fn write_raw_exchange_content_with(
+    root: impl AsRef<Path>,
+    id: Uuid,
+    direction: RawDirection,
+    allow_partial: bool,
     mut output: impl Write,
+    mut factory: impl for<'a> FnMut(
+        &str,
+        Option<u16>,
+        &RawContentHeaders,
+        &'a mut dyn Write,
+    ) -> Result<Box<dyn ContentWriter + 'a>>,
 ) -> Result<bool> {
     validate_exchange_id(id)?;
     let root = root.as_ref();
     let id = id.to_string();
+    let (start_type, chunk_type) = match direction {
+        RawDirection::Request => (REQUEST_STARTED, REQUEST_CHUNK),
+        RawDirection::Response => (RESPONSE_STARTED, RESPONSE_CHUNK),
+    };
     snapshot(root, |db| {
-        let chunk_type = match direction {
-            RawDirection::Request => REQUEST_CHUNK,
-            RawDirection::Response => RESPONSE_CHUNK,
-        };
-        let copy = |destination: &mut dyn Write| {
-            scan(db, &id, |event| {
-                if event.type_name == chunk_type {
+        let mut copy = |destination: &mut dyn Write, verifying: bool| {
+            let mut destination = Some(destination);
+            let mut writer = None;
+            // An incomplete capture without partial opt-in takes precedence
+            // over decoder errors found before the terminal event.
+            let mut deferred_error = None;
+            let summary = scan(db, &id, |event, summary, headers| {
+                let result = if event.type_name == start_type {
+                    factory(
+                        &summary.method,
+                        summary.provider_status,
+                        &headers.context("missing content headers")?,
+                        destination.take().context("duplicate body start")?,
+                    )
+                    .map(|created| writer = Some(created))
+                } else if event.type_name == chunk_type {
                     let bytes = read_blob(db, root, &event.blobs["chunk"])?;
                     ensure!(
                         event.payload["bytes"] == bytes.len(),
                         "chunk length mismatch"
                     );
-                    destination.write_all(&bytes)?;
+                    if deferred_error.is_some() {
+                        return Ok(());
+                    }
+                    writer
+                        .as_mut()
+                        .context("chunk before body start")?
+                        .write_all(&bytes)
+                        .context("writing exchange content")
+                } else {
+                    return Ok(());
+                };
+                if verifying && !allow_partial {
+                    deferred_error = result.err();
+                    Ok(())
+                } else {
+                    result
                 }
-                Ok(())
-            })
+            })?;
+            let complete = match direction {
+                RawDirection::Request => summary.request_complete,
+                RawDirection::Response => summary.outcome == RawOutcome::Completed,
+            };
+            ensure!(
+                complete || allow_partial,
+                "exchange {id} {direction} body is incomplete"
+            );
+            if let Some(error) = deferred_error {
+                return Err(error);
+            }
+            if let Some(writer) = writer {
+                writer.finish().context("finishing exchange content")?;
+            }
+            Ok(complete)
         };
-        // Verify the entire prefix before exposing bytes, using the same snapshot for both scans.
-        let summary = copy(&mut io::sink())?;
-        let complete = match direction {
-            RawDirection::Request => summary.request_complete,
-            RawDirection::Response => summary.outcome == RawOutcome::Completed,
-        };
-        ensure!(
-            complete || allow_partial,
-            "exchange {id} {direction} body is incomplete"
-        );
-        copy(&mut output)?;
-        Ok(complete)
+        copy(&mut io::sink(), true)?;
+        copy(&mut output, false)
     })
 }
 
 fn scan(
     db: &Connection,
     id: &str,
-    mut visit: impl FnMut(RawEvent) -> Result<()>,
+    mut visit: impl FnMut(RawEvent, &RawExchangeSummary, Option<RawContentHeaders>) -> Result<()>,
 ) -> Result<RawExchangeSummary> {
     // The primary key streams in sequence order. Check the exchange index too,
     // so a malformed key outside that range cannot silently shorten the body.
@@ -211,15 +292,15 @@ fn scan(
         .next()?
         .with_context(|| format!("invalid event IDs in exchange {id}"))?;
     let start = RawEvent::from_row(first, id, 0)?;
-    let mut summary = RawExchangeSummary::start(&start)?;
-    visit(start)?;
+    let (mut summary, headers) = RawExchangeSummary::start(&start)?;
+    visit(start, &summary, Some(headers))?;
     let mut sequence = 1;
     while let Some(row) = rows.next()? {
         let event = RawEvent::from_row(row, id, sequence)?;
-        summary
+        let headers = summary
             .observe(&event)
             .with_context(|| format!("invalid event {}", event.event_id))?;
-        visit(event)?;
+        visit(event, &summary, headers)?;
         sequence += 1;
     }
     ensure!(
