@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 
@@ -27,7 +28,10 @@ pub struct CaptureStore(Store);
 
 impl CaptureStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self(Store::open_writer(root.as_ref(), true)?))
+        Ok(Self(Store::open_writer(
+            root.as_ref(),
+            crate::schema::Writer::Raw,
+        )?))
     }
 
     pub fn append(&mut self, event: EventRecord<'_>) -> Result<()> {
@@ -36,29 +40,44 @@ impl CaptureStore {
 
     fn append_with_sync(
         &mut self,
-        mut event: EventRecord<'_>,
+        event: EventRecord<'_>,
         sync: fn(&Path, &Path) -> Result<()>,
     ) -> Result<()> {
+        let Some(event) = RawAppend::new(&self.0, event)? else {
+            return Ok(());
+        };
+        let blob = event.publish(&self.0, sync)?;
+        let tx = self
+            .0
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        event.insert(&tx, blob.as_ref())?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub(super) struct RawAppend<'a> {
+    id: String,
+    event: EventRecord<'a>,
+    refs: BTreeMap<String, String>,
+}
+
+impl<'a> RawAppend<'a> {
+    // Check the identity under the writer lock before publishing any new files.
+    pub(super) fn new(store: &Store, mut event: EventRecord<'a>) -> Result<Option<Self>> {
         raw::validate_exchange_id(event.exchange_id)?;
         let exchange_id = event.exchange_id.to_string();
         let id = raw::event_id(&exchange_id, event.sequence);
         event
             .payload
             .insert("sequence".into(), event.sequence.into());
-        let mut refs = Map::new();
-        let mut prepared = None;
-        if let Some(input) = &event.blob {
-            let blob = self.0.prepare_blob(input.bytes)?;
-            let path = self.0.root.join("blobs").join(&blob.relative);
-            sync(&path, &self.0.root)?;
-            refs.insert(input.role.to_owned(), Value::String(blob.hash.clone()));
-            prepared = Some((blob, input.kind));
+        let mut refs = BTreeMap::new();
+        if let Some(blob) = &event.blob {
+            refs.insert(blob.role.to_owned(), crate::blobs::hash(blob.bytes));
         }
-        let tx = self
-            .0
+        let existing = store
             .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing = tx
             .query_row(
                 "SELECT exchange_id, type, ts_us, payload, blobs FROM event WHERE event_id=?1",
                 [&id],
@@ -79,38 +98,57 @@ impl CaptureStore {
                     && kind == event.type_name
                     && time == event.ts_us
                     && serde_json::from_str::<Map<String, Value>>(&payload)? == event.payload
-                    && serde_json::from_str::<Map<String, Value>>(&blobs)? == refs,
+                    && serde_json::from_str::<BTreeMap<String, String>>(&blobs)? == refs,
                 "conflicting evidence for event {id}"
             );
-            ensure!(
-                prepared.as_ref().is_none_or(|(b, _)| b.indexed),
-                "missing blob index for event {id}"
-            );
-        } else {
-            if let Some((blob, kind)) = prepared
-                && !blob.indexed
-            {
-                blob.register(&tx, kind)?;
+            if let Some(blob) = &event.blob {
+                store.get(&refs[blob.role])?;
             }
-            tx.execute(
-                "INSERT INTO event(event_id, exchange_id, type, ts_us, payload, blobs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    id,
-                    exchange_id,
-                    event.type_name,
-                    event.ts_us,
-                    serde_json::to_string(&event.payload)?,
-                    serde_json::to_string(&refs)?
-                ],
-            )?;
+            return Ok(None);
         }
-        tx.commit()?;
+        Ok(Some(Self { id, event, refs }))
+    }
+
+    pub(super) fn publish(
+        &self,
+        store: &Store,
+        sync: fn(&Path, &Path) -> Result<()>,
+    ) -> Result<Option<crate::PreparedBlob>> {
+        let Some(input) = &self.event.blob else {
+            return Ok(None);
+        };
+        let blob = store.prepare_blob(self.refs[input.role].clone(), input.bytes)?;
+        sync(&store.root.join("blobs").join(&blob.relative), &store.root)?;
+        Ok(Some(blob))
+    }
+
+    pub(super) fn insert(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        prepared: Option<&crate::PreparedBlob>,
+    ) -> Result<()> {
+        if let (Some(blob), Some(input)) = (prepared, &self.event.blob)
+            && !blob.indexed
+        {
+            blob.register(tx, input.kind)?;
+        }
+        tx.execute(
+            "INSERT INTO event(event_id, exchange_id, type, ts_us, payload, blobs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                self.id,
+                self.event.exchange_id.to_string(),
+                self.event.type_name,
+                self.event.ts_us,
+                serde_json::to_string(&self.event.payload)?,
+                serde_json::to_string(&self.refs)?
+            ],
+        )?;
         Ok(())
     }
 }
 
-fn sync_blob(path: &Path, root: &Path) -> Result<()> {
+pub(super) fn sync_blob(path: &Path, root: &Path) -> Result<()> {
     // A published orphan may have survived a process crash before its directory was synced.
     for item in path.ancestors().take_while(|p| *p != root) {
         File::open(item)?.sync_all()?;

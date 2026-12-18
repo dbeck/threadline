@@ -1,0 +1,494 @@
+mod evidence;
+mod model;
+
+use super::input::*;
+use super::rows::*;
+use super::*;
+use crate::{CaptureStore, EventBlob, canonical};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+const ID: Uuid = Uuid::from_u128(0x01930000000070008000000000000001);
+const OTHER: Uuid = Uuid::from_u128(0x01930000000070008000000000000002);
+const T: i64 = 1_100_000;
+
+fn count(db: &Connection, table: &str) -> i64 {
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+fn inputs(db: &Connection, seq: i64) -> Result<Vec<ParsedEvent>> {
+    let text: String = db.query_row(
+        "SELECT inputs_json FROM parsed_change WHERE change_seq=?1",
+        [seq],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn issue() -> CaptureIssue {
+    CaptureIssue {
+        ts_us: T,
+        stage: "request",
+        kind: IssueKind::Unparsed,
+        detail: "invalid JSON",
+        candidates: vec![],
+    }
+}
+
+fn raw_event(seq: u64, kind: &str, payload: Value) -> EventRecord<'_> {
+    EventRecord {
+        exchange_id: ID,
+        sequence: seq,
+        ts_us: T,
+        type_name: kind,
+        payload: payload.as_object().unwrap().clone(),
+        blob: None,
+    }
+}
+
+fn start() -> EventRecord<'static> {
+    raw_event(
+        0,
+        raw::REQUEST_STARTED,
+        json!({"method":"POST","path":"/","content_headers":{
+        "content_type":null,"content_encoding":[],"content_length":null}}),
+    )
+}
+
+fn chunk(seq: u64, offset: usize, bytes: &[u8]) -> EventRecord<'_> {
+    let mut event = raw_event(
+        seq,
+        raw::REQUEST_CHUNK,
+        json!({"offset":offset,"bytes":bytes.len()}),
+    );
+    event.blob = Some(EventBlob {
+        kind: "chunk",
+        role: "chunk",
+        bytes,
+    });
+    event
+}
+
+fn identity() -> HarnessIdentity {
+    HarnessIdentity {
+        harness_id: "h".into(),
+        source: "session_id".into(),
+    }
+}
+
+fn started() -> ParsedEvent {
+    ParsedEvent::ExchangeStarted {
+        ts_us: 1_000_000,
+        connection_id: Some(OTHER.to_string()),
+        method: "POST".into(),
+        path: Some("/v1/chat/completions".into()),
+        protocol: "openai".into(),
+        identity: Some(identity()),
+        user_agent: None,
+        sdk_fingerprint: None,
+        retry_count: Some(0),
+        anthropic_version: None,
+        anthropic_beta: vec![],
+    }
+}
+
+fn run(bytes: &[u8]) -> Run {
+    Run {
+        content_hash: blobs::hash(bytes),
+        bytes: bytes.len() as i64,
+        ..Default::default()
+    }
+}
+
+fn slot(role: &str, bytes: &[u8]) -> Slot {
+    Slot {
+        role: role.into(),
+        content_hash: blobs::hash(bytes),
+        bytes: bytes.len() as i64,
+        runs: vec![run(bytes)],
+        ..Default::default()
+    }
+}
+
+fn call(index: i64, id: &str) -> Call {
+    let text = canonical::call("read", "{ }");
+    Call {
+        provider_id: id.into(),
+        index,
+        name: "read".into(),
+        content_hash: blobs::hash(text.as_bytes()),
+        bytes: text.len() as i64,
+        provider_type: None,
+        extra_hash: None,
+    }
+}
+
+fn request() -> Batch<'static> {
+    let mut batch = Batch::new(ID, 3);
+    batch.content = vec![
+        ("text", b"guide"),
+        ("text", b"old"),
+        ("text", b"a<think>b</think>c"),
+        ("text", b"a"),
+        ("text", b"b"),
+        ("text", b"c"),
+        ("call", b"read\n{}"),
+        ("tool_output", b"ok\r\n"),
+        ("tool_output", b"ok\n"),
+        ("text", b"now"),
+    ];
+    let mut answer = slot("assistant", b"a<think>b</think>c");
+    answer.runs = vec![
+        run(b"a"),
+        Run {
+            inline: true,
+            ..run(b"b")
+        },
+        run(b"c"),
+    ];
+    answer.calls = vec![call(0, "a"), call(1, "b")];
+    let slots = vec![
+        slot("system", b"guide"),
+        slot("user", b"old"),
+        answer,
+        Slot {
+            tool_call_id: Some("a".into()),
+            ..slot("tool", b"ok\r\n")
+        },
+        Slot {
+            tool_call_id: Some("b".into()),
+            ..slot("tool", b"ok\n")
+        },
+        slot("user", b"now"),
+    ];
+    batch.inputs.push(ParsedEvent::RequestComplete {
+        ts_us: T,
+        complete: true,
+        body_bytes: 397,
+        identity: Some(identity()),
+        request: Some(Box::new(Request {
+            slots,
+            ..Default::default()
+        })),
+    });
+    batch
+}
+
+#[test]
+fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
+    for raw in [true, false] {
+        let tmp = tempdir()?;
+        if raw {
+            drop(CaptureStore::open(tmp.path())?);
+        } else {
+            drop(Store::open(tmp.path())?);
+        }
+        std::fs::remove_file(tmp.path().join("writer.lock"))?;
+        assert!(ConversationStore::open(tmp.path()).is_err());
+        assert!(!tmp.path().join("writer.lock").exists());
+    }
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let mut store = ConversationStore::open(root)?;
+    assert!(ConversationStore::open(root).is_err());
+    store.record_issue(ID, 0, issue(), None)?;
+    drop(store);
+    let lock = root.join("writer.lock");
+    std::fs::remove_file(&lock)?;
+    assert!(CaptureStore::open(root).is_err());
+    assert!(Store::open(root).is_err());
+    assert!(crate::list_raw_exchanges(root, 1)?.is_empty());
+    assert!(!lock.exists());
+    let db = Connection::open(root.join("store.db"))?;
+    let state: Vec<u8> = db.query_row(
+        "SELECT state FROM checkpoint WHERE id=1 AND format=1 AND last_change_seq=0",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&state)?["parser_version"],
+        1
+    );
+    for sql in [
+        "DELETE FROM checkpoint",
+        "UPDATE checkpoint SET format=2",
+        "UPDATE checkpoint SET last_change_seq=9",
+        "UPDATE checkpoint SET state=x'00'",
+        "UPDATE meta SET value='raw-v1' WHERE key='capture_format'",
+        "UPDATE meta SET value='10' WHERE key='schema_version'",
+        "DROP TABLE session",
+        "ALTER TABLE step DROP COLUMN provider_id",
+        "DROP INDEX parsed_change_by_exchange",
+        "CREATE TRIGGER stop BEFORE INSERT ON session BEGIN SELECT RAISE(ABORT,'test'); END",
+    ] {
+        let tmp = tempdir()?;
+        let path = tmp.path();
+        drop(ConversationStore::open(path)?);
+        let db = Connection::open(path.join("store.db"))?;
+        db.execute_batch(sql)?;
+        std::fs::remove_file(path.join("writer.lock"))?;
+        let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+        let before = version()?;
+        assert!(ConversationStore::open(path).is_err(), "{sql}");
+        assert!(!path.join("writer.lock").exists());
+        assert_eq!(version()?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_retries_are_checked_before_derivation_or_publication() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut store = ConversationStore::open(tmp.path())?;
+    let batch = || {
+        let mut b = Batch::new(ID, 1);
+        b.inputs = vec![
+            ParsedEvent::ToolCall {
+                ts_us: T,
+                call: call(0, "a"),
+            },
+            ParsedEvent::ToolCall {
+                ts_us: T,
+                call: call(1, "b"),
+            },
+        ];
+        b.content.push(("call", b"read\n{}"));
+        b
+    };
+    assert_eq!(
+        store.apply(Batch::new(ID, 0), None, |_| unreachable!())?.0,
+        None
+    );
+    let event = || Some(chunk(1, 0, b"read\n{}"));
+    assert_eq!(store.apply(batch(), event(), |_| Ok(vec![]))?.0, Some(1));
+    assert_eq!(store.record_issue(OTHER, 0, issue(), None)?, 2);
+    assert_eq!(
+        store.apply(batch(), event(), |_| unreachable!())?.0,
+        Some(1)
+    );
+    assert_eq!(store.record_issue(OTHER, 0, issue(), None)?, 2);
+    let mut next = batch();
+    next.source_key = raw::event_id(&ID.to_string(), 2);
+    assert_eq!(store.apply(next, None, |_| Ok(vec![]))?.0, Some(3));
+    let db = &store.store.db;
+    assert_eq!(count(db, "parsed_change"), 3);
+    assert_eq!(count(db, "event"), 1);
+    assert_eq!(count(db, "capture_issue"), 1);
+    assert_eq!(count(db, "blob"), 1);
+    assert_eq!(inputs(db, 1)?, batch().inputs);
+    let mut different = batch();
+    different.inputs.reverse();
+    assert!(store.apply(different, event(), |_| unreachable!()).is_err());
+    assert!(store.record_issue(OTHER, 1, issue(), None).is_err());
+    drop(store);
+    let mut store = ConversationStore::open(tmp.path())?;
+    assert!(
+        store
+            .apply(batch(), Some(chunk(1, 0, b"changed")), |_| unreachable!())
+            .is_err()
+    );
+    assert!(
+        !tmp.path()
+            .join("blobs")
+            .join(blobs::relative_path(&blobs::hash(b"changed"))?)
+            .exists()
+    );
+    drop(store);
+    let mut store = ConversationStore::open(tmp.path())?;
+    let changed = CaptureIssue {
+        detail: "different",
+        ..issue()
+    };
+    assert!(store.record_issue(OTHER, 0, changed, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn retention_changes_preserve_existing_exchanges_without_backfill() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    ConversationStore::open(root)?.record_issue(OTHER, 0, issue(), None)?;
+    let mut store = ConversationStore::open(root)?;
+    let mut begin = Batch::new(ID, 0);
+    begin.inputs.push(started());
+    store.apply(begin, Some(start()), |_| Ok(vec![]))?;
+    drop(store);
+    let last = Uuid::from_u128(0x01930000000070008000000000000003);
+    ConversationStore::open(root)?.record_issue(last, 0, issue(), None)?;
+    let mut event = start();
+    event.exchange_id = OTHER;
+    assert!(
+        ConversationStore::open(root)?
+            .record_issue(OTHER, 0, issue(), Some(event))
+            .is_err()
+    );
+    let list = crate::list_raw_exchanges(root, 10)?;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].exchange_id, ID.to_string());
+    let db = schema::open_read_only(&root.join("store.db"))?;
+    assert_eq!(count(&db, "parsed_change"), 3);
+    Ok(())
+}
+
+#[test]
+fn any_insert_failure_rolls_back_the_whole_batch_and_leaves_adoptable_files() -> Result<()> {
+    let tables = [
+        "blob",
+        "parsed_change",
+        "session",
+        "turn",
+        "step",
+        "section",
+        "context_entry",
+        "capture_issue",
+        "event",
+    ];
+    for table in tables {
+        let tmp = tempdir()?;
+        let mut store = ConversationStore::open(tmp.path())?;
+        let db = Connection::open(tmp.path().join("store.db"))?;
+        db.execute_batch(&format!(
+            "CREATE TRIGGER stop BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'injected'); END"
+        ))?;
+        let apply = |store: &mut ConversationStore| {
+            let mut b = request();
+            b.issue(issue());
+            store.apply(b, Some(chunk(3, 0, b"raw")), |_| Ok(vec![model::opening()]))
+        };
+        let err = apply(&mut store).unwrap_err();
+        assert!(format!("{err:#}").contains("injected"), "{table} {err:#}");
+        for name in tables {
+            assert_eq!(
+                count(&db, name),
+                0,
+                "{name} survived failure inserting {table}"
+            );
+        }
+        let path = tmp
+            .path()
+            .join("blobs")
+            .join(blobs::relative_path(&blobs::hash(b"guide"))?);
+        assert_eq!(std::fs::read(path)?, b"guide");
+        db.execute_batch("DROP TRIGGER stop")?;
+        assert!(apply(&mut store).is_err());
+        drop(store);
+        let mut store = ConversationStore::open(tmp.path())?;
+        assert_eq!(apply(&mut store)?.0, Some(1));
+        assert_eq!(count(&db, "event"), 1);
+        assert_eq!(count(&db, "capture_issue"), 1);
+        assert_eq!(count(&db, "step"), 10);
+        assert!(crate::verify(tmp.path())?.problems.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_derivation_cannot_be_reused_after_unwinding() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut store = ConversationStore::open(tmp.path())?;
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.apply(request(), None, |_| panic!("derivation failed"))
+    }));
+    assert!(panic.is_err());
+    assert!(store.record_issue(ID, 1, issue(), None).is_err());
+    assert_eq!(count(&store.store.db, "parsed_change"), 0);
+    Ok(())
+}
+
+#[test]
+fn retrying_raw_only_cannot_introduce_a_parsed_batch() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut writer = ConversationStore::open(tmp.path())?;
+    for _ in 0..2 {
+        let (seq, changes) = writer.apply(Batch::new(ID, 0), Some(start()), |_| unreachable!())?;
+        assert!(seq.is_none() && changes.is_empty());
+    }
+    assert!(writer.record_issue(ID, 0, issue(), None).is_err());
+    drop(writer);
+    let mut writer = ConversationStore::open(tmp.path())?;
+    assert!(writer.record_issue(ID, 0, issue(), Some(start())).is_err());
+    assert_eq!(count(&writer.store.db, "event"), 1);
+    assert_eq!(count(&writer.store.db, "parsed_change"), 0);
+    Ok(())
+}
+
+#[test]
+fn mismatched_sources_and_missing_content_fail_before_publication() -> Result<()> {
+    let tmp = tempdir()?;
+    for (exchange, sequence) in [(OTHER, 3), (ID, 4)] {
+        let mut writer = ConversationStore::open(tmp.path())?;
+        let mut raw = chunk(sequence, 0, b"raw");
+        raw.exchange_id = exchange;
+        assert!(
+            writer
+                .apply(request(), Some(raw), |_| unreachable!())
+                .is_err()
+        );
+    }
+    let mut writer = ConversationStore::open(tmp.path())?;
+    let mut b = request();
+    b.content.pop();
+    assert!(
+        writer
+            .apply(b, Some(chunk(3, 0, b"raw")), |_| Ok(vec![model::opening()]))
+            .is_err()
+    );
+    assert_eq!(count(&writer.store.db, "event"), 0);
+    assert_eq!(count(&writer.store.db, "parsed_change"), 0);
+    assert_eq!(std::fs::read_dir(tmp.path().join("blobs"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn context_must_match_the_target_occurrence() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut writer = ConversationStore::open(tmp.path())?;
+    let mut derived = model::opening();
+    derived.entries[0].target_id = derived.entries[1].target_id.clone();
+    assert!(
+        writer
+            .apply(request(), None, |_| Ok(vec![derived]))
+            .is_err()
+    );
+    assert_eq!(count(&writer.store.db, "step"), 0);
+    assert_eq!(count(&writer.store.db, "parsed_change"), 0);
+    Ok(())
+}
+
+#[test]
+fn ambiguous_candidates_are_immutable_and_versions_are_checked_on_retry() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path();
+    let ambiguous = || CaptureIssue {
+        kind: IssueKind::Ambiguous,
+        stage: "correlation",
+        detail: "multiple sessions",
+        candidates: vec![ids::session(T, 1), ids::session(T, 2)],
+        ts_us: T,
+    };
+    let mut writer = ConversationStore::open(path)?;
+    assert_eq!(writer.record_issue(ID, 0, ambiguous(), None)?, 1);
+    assert_eq!(writer.record_issue(ID, 0, ambiguous(), None)?, 1);
+    let mut conflict = ambiguous();
+    conflict.candidates.pop();
+    assert!(writer.record_issue(ID, 0, conflict, None).is_err());
+    drop(writer);
+    let db = Connection::open(path.join("store.db"))?;
+    for sql in [
+        "UPDATE parsed_change SET parser_version=2",
+        "UPDATE parsed_change SET parser_version=1, derivation_version=2",
+        "UPDATE parsed_change SET derivation_version=1,
+            inputs_json=json_set(inputs_json, '$[0].unexpected', 1)",
+    ] {
+        db.execute_batch(sql)?;
+        let mut writer = ConversationStore::open(path)?;
+        assert!(
+            writer.record_issue(ID, 0, ambiguous(), None).is_err(),
+            "{sql}"
+        );
+    }
+    assert_eq!(count(&db, "capture_issue"), 1);
+    assert_eq!(count(&db, "parsed_change"), 1);
+    Ok(())
+}

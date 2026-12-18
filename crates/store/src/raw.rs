@@ -119,9 +119,9 @@ pub(super) fn event_id(exchange_id: &str, sequence: u64) -> String {
 }
 
 fn snapshot<T>(root: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let mut db = schema::open_read_only(&root.join("store.db"))?;
+    let mut db = schema::reader(&root.join("store.db"))?;
     let tx = db.transaction()?;
-    schema::check_capture(&tx)?;
+    schema::check_raw_reader(&tx)?;
     read(&tx)
 }
 

@@ -1,8 +1,11 @@
 //! Store bytes in a Threadline capture and retrieve them by SHA-256.
 
 mod blobs;
+pub mod canonical;
 mod capture;
 mod context;
+mod conversation;
+pub mod ids;
 mod lock;
 pub mod raw;
 mod reference;
@@ -14,6 +17,7 @@ mod verify;
 
 pub use capture::{CaptureStore, EventBlob, EventRecord};
 pub use context::{ContextEntry, TurnContext, turn_context_by_id};
+pub use conversation::{CaptureIssue, ConversationStore, IssueKind};
 pub use raw::{
     ContentWriter, RawContentHeaders, RawDirection, RawEvent, RawExchangeSummary, RawHeaderValue,
     RawOutcome, list_raw_exchanges, raw_exchange_events, write_raw_exchange_content,
@@ -32,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Row, params};
+use schema::Writer;
 
 pub struct Store {
     root: PathBuf,
@@ -41,24 +46,24 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_writer(root.as_ref(), false)
+        Self::open_writer(root.as_ref(), Writer::Store)
     }
 
-    fn open_writer(root: &Path, capture: bool) -> Result<Self> {
+    fn open_writer(root: &Path, writer: Writer) -> Result<Self> {
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
         let lock_path = root.join("writer.lock");
         // Reject unrelated databases before creating or updating a writer lock.
         // schema::open rechecks the version under the lock.
-        schema::check_destination(&root, capture)?;
+        schema::check_destination(&root, writer)?;
         let lock = lock::acquire(&lock_path)?;
-        if capture && !root.join("store.db").try_exists()? {
-            schema::check_destination(&root, true)?;
+        if writer != Writer::Store && !root.join("store.db").try_exists()? {
+            schema::check_destination(&root, writer)?;
         }
-        let db = schema::open(&root, capture)?;
+        let db = schema::open(&root, writer)?;
         fs::create_dir_all(root.join("blobs"))?;
         fs::create_dir_all(root.join("tmp"))?;
-        if capture {
+        if writer != Writer::Store {
             for directory in root.ancestors() {
                 File::open(directory)?.sync_all()?;
             }
@@ -73,15 +78,14 @@ impl Store {
     /// Store exact bytes and return their lowercase SHA-256 digest.
     /// Repeated content keeps the kind supplied on its first successful insertion.
     pub fn put(&self, kind: &str, bytes: &[u8]) -> Result<String> {
-        let blob = self.prepare_blob(bytes)?;
+        let blob = self.prepare_blob(blobs::hash(bytes), bytes)?;
         if !blob.indexed {
             blob.register(&self.db, kind)?;
         }
         Ok(blob.hash)
     }
 
-    fn prepare_blob(&self, bytes: &[u8]) -> Result<PreparedBlob> {
-        let hash = blobs::hash(bytes);
+    fn prepare_blob(&self, hash: String, bytes: &[u8]) -> Result<PreparedBlob> {
         let relative = blobs::relative_path(&hash)?;
         let path = self.root.join("blobs").join(&relative);
         let size = i64::try_from(bytes.len())?;
