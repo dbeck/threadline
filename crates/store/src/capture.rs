@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_refuses_each_derived_table_and_preserves_evidence() -> Result<()> {
+    fn restart_refuses_conversation_rows_and_preserves_evidence() -> Result<()> {
         for insert in [
             "INSERT INTO turn(turn_id, session_id, seq, kind, status, started_ts_us)
              VALUES ('t', 's', 0, 'work', 'open', 1)",
@@ -309,7 +309,7 @@ mod tests {
             std::fs::remove_file(&lock)?;
 
             let error = CaptureStore::open(root.path()).err().expect("mixed store reopened");
-            assert!(error.to_string().contains("derived rows"), "{insert}: {error}");
+            assert!(error.to_string().contains("conversation rows"), "{insert}: {error}");
             assert_eq!(data_version()?, before);
             assert!(!lock.exists());
             let report = crate::verify(root.path())?;

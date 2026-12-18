@@ -1,150 +1,10 @@
 use super::*;
 
-fn work() -> TurnRow {
-    let session_id = ids::session(T, 1);
-    TurnRow {
-        turn_id: ids::turn(T, &session_id, 1),
-        session_id,
-        seq: 1,
-        kind: "work".into(),
-        status: "active".into(),
-        started_ts_us: T,
-        ..Default::default()
-    }
-}
-
-pub(super) fn opening() -> Derived {
-    let exchange = ID.to_string();
-    let turn = work();
-    let session = turn.session_id.clone();
-    let history = ids::history(T, &session);
-    let context = ids::context(T, &turn.turn_id);
-    let mut model = Derived {
-        session: Some(SessionRow {
-            session_id: session.clone(),
-            harness_id: Some("h".into()),
-            started_ts_us: T,
-            last_ts_us: T,
-            ..Default::default()
-        }),
-        history_turn: Some(TurnRow {
-            turn_id: history.clone(),
-            session_id: session.clone(),
-            seq: 0,
-            kind: "history".into(),
-            status: "active".into(),
-            started_ts_us: T,
-            ..Default::default()
-        }),
-        sections: vec![SectionRow {
-            section_id: ids::system(T, &context, 0),
-            step_id: context.clone(),
-            position: 0,
-            kind: "SystemPrompt".into(),
-            content_hash: Some(blobs::hash(b"guide")),
-            bytes: Some(5),
-            parent_id: None,
-        }],
-        ..Default::default()
-    };
-    let base = StepRow {
-        step_id: context.clone(),
-        turn_id: Some(turn.turn_id.clone()),
-        session_id: session.clone(),
-        seq: Some(0),
-        kind: "UserContext".into(),
-        direction: "request".into(),
-        ts_us: T,
-        provenance: "observed".into(),
-        ..Default::default()
-    };
-    model.steps.push(base);
-    let mut call_ids = Vec::new();
-    for (i, (position, kind, bytes, run)) in [
-        (1, "UserMessage", "old", 1),
-        (2, "Prose", "a", 2),
-        (2, "InlineThinking", "b", 3),
-        (2, "Prose", "c", 4),
-        (2, "ToolCall", "read\n{}", 0),
-        (2, "ToolCall", "read\n{}", 0),
-        (3, "ToolResult", "ok\r\n", 5),
-        (4, "ToolResult", "ok\n", 6),
-        (5, "UserMessage", "now", 7),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let hash = blobs::hash(bytes.as_bytes());
-        let mut step = StepRow {
-            session_id: session.clone(),
-            direction: "request".into(),
-            ts_us: T,
-            kind: kind.into(),
-            position: Some(position),
-            provenance: "observed".into(),
-            content_hash: Some(hash.clone()),
-            bytes: Some(bytes.len() as i64),
-            ..Default::default()
-        };
-        if kind == "ToolCall" {
-            let index = call_ids.len() as i64;
-            step.step_id = ids::request_call(T, &exchange, position, index, &hash);
-            step.provider_id = Some(if index == 0 { "a" } else { "b" }.into());
-            step.provider_index = Some(index);
-            call_ids.push(step.step_id.clone());
-        } else {
-            step.step_id = ids::request_run(T, &exchange, position, run, kind, &hash);
-            if kind == "ToolResult" {
-                step.parent_id = Some(call_ids[i - 6].clone());
-            }
-        }
-        if position == 5 {
-            step.seq = Some(1);
-            step.turn_id = Some(turn.turn_id.clone());
-        } else {
-            step.seq = Some(i as i64);
-            step.turn_id = Some(history.clone());
-            model.entries.push(EntryRow {
-                context_entry_id: ids::entry(T, &turn.turn_id, i, &hash),
-                step_id: context.clone(),
-                position: i as i64 + 1,
-                kind: kind.into(),
-                target_id: step.step_id.clone(),
-                content_hash: hash,
-                provenance: "recalled".into(),
-            });
-        }
-        model.steps.push(step);
-    }
-    model.turn = Some(turn);
-    model
-}
-
-fn response() -> (Batch<'static>, Derived) {
-    let mut batch = Batch::new(ID, 4);
+fn response() -> ParsedCapture<'static> {
+    let mut capture = ParsedCapture::new(ID, 4);
     let ts_us = 1_200_000;
-    let mut turn = work();
-    turn.status = "completed".into();
-    turn.end_reason = Some("stop".into());
-    turn.ended_ts_us = Some(ts_us);
-    let hash = blobs::hash(b"yes");
-    let step = StepRow {
-        step_id: ids::response(ts_us, &ID.to_string(), 0, "Prose", &hash),
-        turn_id: Some(turn.turn_id.clone()),
-        session_id: turn.session_id.clone(),
-        seq: Some(2),
-        kind: "Prose".into(),
-        direction: "response".into(),
-        position: Some(0),
-        provenance: "observed".into(),
-        content_hash: Some(hash.clone()),
-        bytes: Some(3),
-        ts_us,
-        finish_reason: turn.end_reason.clone(),
-        ..Default::default()
-    };
-    batch.content.push(("section", b"yes"));
-    batch.inputs.push(ParsedEvent::ResponseComplete {
+    let hash = capture.add_content("section", b"yes");
+    capture.inputs.push(ParsedEvent::ResponseComplete {
         ts_us,
         sections: vec![Section {
             kind: "Prose".into(),
@@ -152,7 +12,7 @@ fn response() -> (Batch<'static>, Derived) {
             bytes: 3,
             ..Default::default()
         }],
-        finish_reason: turn.end_reason.clone(),
+        finish_reason: Some("stop".into()),
         response_id: None,
         response_created: None,
         served_model: None,
@@ -162,40 +22,24 @@ fn response() -> (Batch<'static>, Derived) {
         res_bytes: 3,
         extra_hash: None,
     });
-    (
-        batch,
-        Derived {
-            turn: Some(turn),
-            steps: vec![step],
-            ..Default::default()
-        },
-    )
+    capture
 }
 
 fn write_conversation(store: &mut ConversationStore, retain: bool) -> Result<()> {
-    let mut begin = Batch::new(ID, 0);
+    let mut begin = ParsedCapture::new(ID, 0);
     begin.inputs.push(started());
-    store.apply(begin, retain.then(start), |_| Ok(vec![]))?;
+    store.apply(begin, retain.then(start))?;
     if retain {
-        store.apply(
-            Batch::new(ID, 1),
-            Some(chunk(1, 0, b"guide")),
-            |_| unreachable!(),
-        )?;
-        store.apply(
-            Batch::new(ID, 2),
-            Some(chunk(2, 5, b" more")),
-            |_| unreachable!(),
-        )?;
+        store.apply(ParsedCapture::new(ID, 1), Some(chunk(1, 0, b"guide")))?;
+        store.apply(ParsedCapture::new(ID, 2), Some(chunk(2, 5, b" more")))?;
     }
-    let (seq, changes) = store.apply(
+    let (seq, events) = store.apply(
         request(),
         retain.then(|| raw_event(3, raw::REQUEST_COMPLETE, json!({"bytes":10}))),
-        |_| Ok(vec![opening()]),
     )?;
-    assert_eq!((seq, changes.len()), (Some(2), 1));
-    let (answer, model) = response();
-    store.apply(answer, None, |_| Ok(vec![model]))?;
+    assert_eq!((seq, events.len()), (Some(2), 10));
+    let answer = response();
+    store.apply(answer, None)?;
     Ok(())
 }
 
@@ -265,7 +109,7 @@ fn check_conversation(root: &Path) -> Result<()> {
     }
     let db = schema::open_read_only(&root.join("store.db"))?;
     assert_eq!(inputs(&db, 2)?, request().inputs);
-    assert_eq!(inputs(&db, 3)?, response().0.inputs);
+    assert_eq!(inputs(&db, 3)?, response().inputs);
     let links: i64 = db.query_row(
         "SELECT count(*) FROM step r JOIN step c ON r.parent_id = c.step_id
          WHERE r.kind = 'ToolResult' AND c.kind = 'ToolCall'
@@ -299,10 +143,10 @@ fn parsed_evidence_stands_alone() -> Result<()> {
             assert_eq!(out, b"guide more");
             let db = Connection::open(root.join("store.db"))?;
             let mut refs = BlobReferences::default();
-            let batches = (1..=3)
+            let changes = (1..=3)
                 .map(|n| inputs(&db, n))
                 .collect::<Result<Vec<_>>>()?;
-            for input in batches.iter().flatten() {
+            for input in changes.iter().flatten() {
                 input.check(&mut refs)?;
             }
             let mut model = db.prepare(

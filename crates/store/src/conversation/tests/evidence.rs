@@ -1,11 +1,23 @@
 use super::*;
 
-fn persist(writer: &mut ConversationStore, batch: Batch<'_>, seq: i64) -> Result<()> {
-    let expected = batch.inputs.clone();
-    let (position, changes) = writer.apply(batch, None, |_| Ok(vec![]))?;
+fn persist(writer: &mut ConversationStore, capture: ParsedCapture<'_>, seq: i64) -> Result<()> {
+    let expected = capture.inputs.clone();
+    let (position, _) = writer.apply(capture, None)?;
     assert_eq!(position, Some(seq));
-    assert!(changes.is_empty());
-    assert_eq!(inputs(&writer.store.db, seq)?, expected);
+    let recorded = inputs(&writer.store.db, seq)?;
+    if expected
+        .iter()
+        .any(|event| matches!(event, ParsedEvent::RequestComplete { .. }))
+    {
+        assert_eq!(recorded.len(), expected.len() + 1);
+        assert!(matches!(
+            recorded.last(),
+            Some(ParsedEvent::CaptureIssue { .. })
+        ));
+        assert_eq!(recorded[..expected.len()], expected);
+    } else {
+        assert_eq!(recorded, expected);
+    }
     Ok(())
 }
 
@@ -42,12 +54,17 @@ fn growing_histories_share_content_and_preserve_request_metadata() -> Result<()>
             account_uuid: Some("account".into()),
             role: "agent".into(),
         }),
-        slots: vec![],
+        messages: vec![],
     };
     for (seq, id) in [(1, ID), (2, OTHER)] {
-        let mut b = Batch::new(id, 1);
+        let mut capture = ParsedCapture::new(id, 1);
+        let mut begin = started();
+        if let ParsedEvent::ExchangeStarted { identity, .. } = &mut begin {
+            *identity = None;
+        }
+        capture.inputs.push(begin);
         if seq == 1 {
-            b.content = vec![
+            capture.content = vec![
                 ("text", b"again"),
                 ("params", params),
                 ("tools", tools),
@@ -56,16 +73,16 @@ fn growing_histories_share_content_and_preserve_request_metadata() -> Result<()>
                 ("block", b"x\r\n"),
             ];
         }
-        let mut message = slot("user", b"again");
-        message.opens_turn = Some(false);
-        message.blocks.push(Block {
+        let mut user_message = message("user", b"again");
+        user_message.opens_turn = Some(false);
+        user_message.blocks.push(Block {
             kind: "tag".into(),
             extra_hash: None,
             content_hash: blobs::hash(b"x\r\n"),
             bytes: 3,
         });
-        req.slots.push(message);
-        b.inputs.push(ParsedEvent::RequestComplete {
+        req.messages.push(user_message);
+        capture.inputs.push(ParsedEvent::RequestComplete {
             ts_us: T,
             complete: true,
             body_bytes: seq * 200,
@@ -75,7 +92,14 @@ fn growing_histories_share_content_and_preserve_request_metadata() -> Result<()>
             }),
             request: Some(Box::new(req.clone())),
         });
-        persist(&mut writer, b, seq)?;
+        persist(&mut writer, capture, seq)?;
+        let message_count: i64 = writer.store.db.query_row(
+            "SELECT json_array_length(inputs_json, '$[1].request.messages')
+             FROM parsed_change WHERE change_seq=?1 AND tracker_version=1",
+            [seq],
+            |row| row.get(0),
+        )?;
+        assert_eq!(message_count, seq);
         assert_eq!(count(&writer.store.db, "blob"), 6);
     }
     assert_eq!(writer.store.get(&blobs::hash(b"x\r\n"))?, b"x\r\n");
@@ -131,7 +155,7 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
     let mut writer = ConversationStore::open(dir.path())?;
     let call_fields = br#"{"execution":"local"}"#;
     let usage_fields = br#"{"provider_units":17}"#;
-    let mut first = Batch::new(ID, 0);
+    let mut first = ParsedCapture::new(ID, 0);
     first.inputs = vec![
         started(),
         headers(200),
@@ -146,15 +170,13 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
     first.content.push(("extra", call_fields));
     first.content.push(("call", b"read\n{}"));
     persist(&mut writer, first, 1)?;
-    drop(writer);
 
-    let mut writer = ConversationStore::open(dir.path())?;
     assert!(
         matches!(&inputs(&writer.store.db, 1)?[2], ParsedEvent::ToolCall { call, .. } if call.index == 4)
     );
     let signed = br#"[{"type":"thinking","thinking":"abc","signature":"AA=="}]"#;
-    let mut b = Batch::new(ID, 1);
-    b.content = vec![("provider_message", signed), ("text", b"abc")];
+    let mut capture = ParsedCapture::new(ID, 1);
+    capture.content = vec![("provider_message", signed), ("text", b"abc")];
     let sections = vec![
         Section {
             kind: "Thinking".into(),
@@ -176,7 +198,7 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
         },
     ];
     for (ordinal, block) in sections.iter().enumerate() {
-        b.inputs.push(ParsedEvent::ResponseBlock {
+        capture.inputs.push(ParsedEvent::ResponseBlock {
             ts_us: T,
             ordinal,
             name: block.call_id.as_ref().map(|_| "read".into()),
@@ -194,9 +216,9 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
     {
         usage.extra_hash = Some(blobs::hash(usage_fields));
     }
-    b.content.push(("extra", usage_fields));
-    b.inputs.push(complete);
-    persist(&mut writer, b, 2)?;
+    capture.content.push(("extra", usage_fields));
+    capture.inputs.push(complete);
+    persist(&mut writer, capture, 2)?;
     assert_eq!(writer.store.get(&blobs::hash(signed))?, signed);
     assert_eq!(writer.store.get(&blobs::hash(call_fields))?, call_fields);
     assert_eq!(writer.store.get(&blobs::hash(usage_fields))?, usage_fields);
@@ -208,7 +230,7 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
 fn provider_errors_and_partial_transport_failures_remain_distinct_without_steps() -> Result<()> {
     let dir = tempdir()?;
     let mut writer = ConversationStore::open(dir.path())?;
-    let mut rejected = Batch::new(ID, 0);
+    let mut rejected = ParsedCapture::new(ID, 0);
     rejected.inputs = vec![
         headers(429),
         completion(ResponseOutcome::ProviderError, vec![], None),
@@ -222,7 +244,7 @@ fn provider_errors_and_partial_transport_failures_remain_distinct_without_steps(
     ];
     persist(&mut writer, rejected, 1)?;
 
-    let mut partial = Batch::new(OTHER, 0);
+    let mut partial = ParsedCapture::new(OTHER, 0);
     partial.content = vec![("text", b"a"), ("text", b"b")];
     let sections = [("Prose", b"a"), ("InlineThinking", b"b")].map(|(kind, text)| Section {
         kind: kind.into(),

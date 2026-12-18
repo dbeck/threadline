@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Slot {
+pub struct RequestMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_hash: Option<String>,
     pub role: String,
@@ -82,7 +82,7 @@ pub struct Request {
     pub extra_hash: Option<String>,
     pub model: Option<String>,
     pub cache_retention: Option<String>,
-    pub slots: Vec<Slot>,
+    pub messages: Vec<RequestMessage>,
     pub tools: Option<String>,
     pub tools_bytes: Option<i64>,
     pub params: Option<String>,
@@ -278,18 +278,18 @@ impl ParsedEvent {
                 refs.optional(&request.params, None)?;
                 refs.optional(&request.provider_context, request.provider_context_bytes)?;
                 refs.optional(&request.extra_hash, None)?;
-                for slot in &request.slots {
-                    refs.add(&slot.content_hash, Some(slot.bytes))?;
-                    refs.optional(&slot.extra_hash, None)?;
-                    for run in &slot.runs {
+                for message in &request.messages {
+                    refs.add(&message.content_hash, Some(message.bytes))?;
+                    refs.optional(&message.extra_hash, None)?;
+                    for run in &message.runs {
                         refs.add(&run.content_hash, Some(run.bytes))?;
                         refs.optional(&run.extra_hash, None)?;
                     }
-                    for block in &slot.blocks {
+                    for block in &message.blocks {
                         refs.add(&block.content_hash, Some(block.bytes))?;
                         refs.optional(&block.extra_hash, None)?;
                     }
-                    for call in &slot.calls {
+                    for call in &message.calls {
                         refs.call(call)?;
                     }
                 }
@@ -330,5 +330,37 @@ impl ParsedEvent {
             | Self::UpstreamResponded { .. } => {}
         }
         Ok(())
+    }
+}
+
+impl HarnessIdentity {
+    pub fn from_headers<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<Self> {
+        const SESSION: [&str; 4] = [
+            "session_id",
+            "x-client-request-id",
+            "x-session-affinity",
+            "x-session-id",
+        ];
+        headers
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .filter_map(|(name, value)| {
+                let rank = SESSION
+                    .iter()
+                    .position(|header| header.eq_ignore_ascii_case(name))?;
+                Some((rank, value))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(rank, value)| Self {
+                source: SESSION[rank].into(),
+                harness_id: value.into(),
+            })
+    }
+
+    pub fn from_cache_key(key: &str) -> Option<Self> {
+        (!key.is_empty()).then(|| Self {
+            source: "prompt_cache_key".into(),
+            harness_id: key.into(),
+        })
     }
 }

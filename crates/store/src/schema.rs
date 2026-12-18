@@ -87,8 +87,8 @@ fn create(db: &mut Connection, writer: Writer) -> Result<()> {
 fn initial_state() -> serde_json::Value {
     serde_json::json!({
         "parser_version": 1,
-        "derivation_version": 1,
-        "deriver": {
+        "tracker_version": 1,
+        "tracker": {
             "sessions": {}, "turns": {}, "exchanges": {}, "steps": {}, "sections": {},
             "threads": {}, "harness_sessions": {}, "harness_of": {}, "adoptions": {},
             "history_turns": {}, "calls": [], "sessions_made": 0
@@ -175,7 +175,7 @@ fn check_format(db: &Connection, writer: Writer) -> Result<()> {
     if writer == Writer::Conversation {
         return Ok(());
     }
-    let has_derived_rows: bool = db.query_row(
+    let has_conversation_rows: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM turn)
              OR EXISTS(SELECT 1 FROM step)
              OR EXISTS(SELECT 1 FROM section)
@@ -183,7 +183,10 @@ fn check_format(db: &Connection, writer: Writer) -> Result<()> {
         [],
         |row| row.get(0),
     )?;
-    ensure!(!has_derived_rows, "raw capture store contains derived rows");
+    ensure!(
+        !has_conversation_rows,
+        "raw capture store contains conversation rows"
+    );
     Ok(())
 }
 

@@ -1,8 +1,7 @@
+mod attribution;
 mod evidence;
 mod model;
 
-use super::input::*;
-use super::rows::*;
 use super::*;
 use crate::{CaptureStore, EventBlob, canonical};
 use serde_json::{Value, json};
@@ -101,8 +100,8 @@ fn run(bytes: &[u8]) -> Run {
     }
 }
 
-fn slot(role: &str, bytes: &[u8]) -> Slot {
-    Slot {
+fn message(role: &str, bytes: &[u8]) -> RequestMessage {
+    RequestMessage {
         role: role.into(),
         content_hash: blobs::hash(bytes),
         bytes: bytes.len() as i64,
@@ -124,9 +123,9 @@ fn call(index: i64, id: &str) -> Call {
     }
 }
 
-fn request() -> Batch<'static> {
-    let mut batch = Batch::new(ID, 3);
-    batch.content = vec![
+fn request() -> ParsedCapture<'static> {
+    let mut capture = ParsedCapture::new(ID, 3);
+    capture.content = vec![
         ("text", b"guide"),
         ("text", b"old"),
         ("text", b"a<think>b</think>c"),
@@ -138,7 +137,7 @@ fn request() -> Batch<'static> {
         ("tool_output", b"ok\n"),
         ("text", b"now"),
     ];
-    let mut answer = slot("assistant", b"a<think>b</think>c");
+    let mut answer = message("assistant", b"a<think>b</think>c");
     answer.runs = vec![
         run(b"a"),
         Run {
@@ -148,31 +147,31 @@ fn request() -> Batch<'static> {
         run(b"c"),
     ];
     answer.calls = vec![call(0, "a"), call(1, "b")];
-    let slots = vec![
-        slot("system", b"guide"),
-        slot("user", b"old"),
+    let messages = vec![
+        message("system", b"guide"),
+        message("user", b"old"),
         answer,
-        Slot {
+        RequestMessage {
             tool_call_id: Some("a".into()),
-            ..slot("tool", b"ok\r\n")
+            ..message("tool", b"ok\r\n")
         },
-        Slot {
+        RequestMessage {
             tool_call_id: Some("b".into()),
-            ..slot("tool", b"ok\n")
+            ..message("tool", b"ok\n")
         },
-        slot("user", b"now"),
+        message("user", b"now"),
     ];
-    batch.inputs.push(ParsedEvent::RequestComplete {
+    capture.inputs.push(ParsedEvent::RequestComplete {
         ts_us: T,
         complete: true,
         body_bytes: 397,
         identity: Some(identity()),
         request: Some(Box::new(Request {
-            slots,
+            messages,
             ..Default::default()
         })),
     });
-    batch
+    capture
 }
 
 #[test]
@@ -206,10 +205,10 @@ fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(
-        serde_json::from_slice::<Value>(&state)?["parser_version"],
-        1
-    );
+    let state: Value = serde_json::from_slice(&state)?;
+    assert_eq!(state["parser_version"], 1);
+    assert_eq!(state["tracker_version"], 1);
+    assert_eq!(state["tracker"]["sessions"], json!({}));
     for sql in [
         "DELETE FROM checkpoint",
         "UPDATE checkpoint SET format=2",
@@ -238,12 +237,12 @@ fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
 }
 
 #[test]
-fn source_retries_are_checked_before_derivation_or_publication() -> Result<()> {
+fn source_retries_are_checked_before_tracking_or_publication() -> Result<()> {
     let tmp = tempdir()?;
     let mut store = ConversationStore::open(tmp.path())?;
-    let batch = || {
-        let mut b = Batch::new(ID, 1);
-        b.inputs = vec![
+    let make_capture = || {
+        let mut capture = ParsedCapture::new(ID, 1);
+        capture.inputs = vec![
             ParsedEvent::ToolCall {
                 ts_us: T,
                 call: call(0, "a"),
@@ -253,39 +252,33 @@ fn source_retries_are_checked_before_derivation_or_publication() -> Result<()> {
                 call: call(1, "b"),
             },
         ];
-        b.content.push(("call", b"read\n{}"));
-        b
+        capture.content.push(("call", b"read\n{}"));
+        capture
     };
-    assert_eq!(
-        store.apply(Batch::new(ID, 0), None, |_| unreachable!())?.0,
-        None
-    );
+    assert_eq!(store.apply(ParsedCapture::new(ID, 0), None)?.0, None);
     let event = || Some(chunk(1, 0, b"read\n{}"));
-    assert_eq!(store.apply(batch(), event(), |_| Ok(vec![]))?.0, Some(1));
+    assert_eq!(store.apply(make_capture(), event())?.0, Some(1));
     assert_eq!(store.record_issue(OTHER, 0, issue(), None)?, 2);
-    assert_eq!(
-        store.apply(batch(), event(), |_| unreachable!())?.0,
-        Some(1)
-    );
+    assert_eq!(store.apply(make_capture(), event())?.0, Some(1));
     assert_eq!(store.record_issue(OTHER, 0, issue(), None)?, 2);
-    let mut next = batch();
+    let mut next = make_capture();
     next.source_key = raw::event_id(&ID.to_string(), 2);
-    assert_eq!(store.apply(next, None, |_| Ok(vec![]))?.0, Some(3));
+    assert_eq!(store.apply(next, None)?.0, Some(3));
     let db = &store.store.db;
     assert_eq!(count(db, "parsed_change"), 3);
     assert_eq!(count(db, "event"), 1);
     assert_eq!(count(db, "capture_issue"), 1);
     assert_eq!(count(db, "blob"), 1);
-    assert_eq!(inputs(db, 1)?, batch().inputs);
-    let mut different = batch();
+    assert_eq!(inputs(db, 1)?, make_capture().inputs);
+    let mut different = make_capture();
     different.inputs.reverse();
-    assert!(store.apply(different, event(), |_| unreachable!()).is_err());
+    assert!(store.apply(different, event()).is_err());
     assert!(store.record_issue(OTHER, 1, issue(), None).is_err());
     drop(store);
     let mut store = ConversationStore::open(tmp.path())?;
     assert!(
         store
-            .apply(batch(), Some(chunk(1, 0, b"changed")), |_| unreachable!())
+            .apply(make_capture(), Some(chunk(1, 0, b"changed")))
             .is_err()
     );
     assert!(
@@ -308,11 +301,11 @@ fn source_retries_are_checked_before_derivation_or_publication() -> Result<()> {
 fn retention_changes_preserve_existing_exchanges_without_backfill() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path();
-    ConversationStore::open(root)?.record_issue(OTHER, 0, issue(), None)?;
     let mut store = ConversationStore::open(root)?;
-    let mut begin = Batch::new(ID, 0);
+    store.record_issue(OTHER, 0, issue(), None)?;
+    let mut begin = ParsedCapture::new(ID, 0);
     begin.inputs.push(started());
-    store.apply(begin, Some(start()), |_| Ok(vec![]))?;
+    store.apply(begin, Some(start()))?;
     drop(store);
     let last = Uuid::from_u128(0x01930000000070008000000000000003);
     ConversationStore::open(root)?.record_issue(last, 0, issue(), None)?;
@@ -332,7 +325,7 @@ fn retention_changes_preserve_existing_exchanges_without_backfill() -> Result<()
 }
 
 #[test]
-fn any_insert_failure_rolls_back_the_whole_batch_and_leaves_adoptable_files() -> Result<()> {
+fn any_insert_failure_rolls_back_the_whole_capture_and_leaves_adoptable_files() -> Result<()> {
     let tables = [
         "blob",
         "parsed_change",
@@ -352,9 +345,10 @@ fn any_insert_failure_rolls_back_the_whole_batch_and_leaves_adoptable_files() ->
             "CREATE TRIGGER stop BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'injected'); END"
         ))?;
         let apply = |store: &mut ConversationStore| {
-            let mut b = request();
-            b.issue(issue());
-            store.apply(b, Some(chunk(3, 0, b"raw")), |_| Ok(vec![model::opening()]))
+            let mut capture = request();
+            capture.inputs.insert(0, started());
+            capture.issue(issue());
+            store.apply(capture, Some(chunk(3, 0, b"raw")))
         };
         let err = apply(&mut store).unwrap_err();
         assert!(format!("{err:#}").contains("injected"), "{table} {err:#}");
@@ -384,25 +378,28 @@ fn any_insert_failure_rolls_back_the_whole_batch_and_leaves_adoptable_files() ->
 }
 
 #[test]
-fn failed_derivation_cannot_be_reused_after_unwinding() -> Result<()> {
+fn populated_store_requires_restoration_before_new_attribution() -> Result<()> {
     let tmp = tempdir()?;
-    let mut store = ConversationStore::open(tmp.path())?;
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        store.apply(request(), None, |_| panic!("derivation failed"))
-    }));
-    assert!(panic.is_err());
-    assert!(store.record_issue(ID, 1, issue(), None).is_err());
-    assert_eq!(count(&store.store.db, "parsed_change"), 0);
+    let mut writer = ConversationStore::open(tmp.path())?;
+    let mut begin = ParsedCapture::new(ID, 0);
+    begin.inputs.push(started());
+    writer.apply(begin, None)?;
+    drop(writer);
+    let mut writer = ConversationStore::open(tmp.path())?;
+    let error = writer.apply(request(), None).unwrap_err();
+    assert!(error.to_string().contains("restoring"));
+    assert_eq!(count(&writer.store.db, "parsed_change"), 1);
+    assert_eq!(count(&writer.store.db, "session"), 0);
     Ok(())
 }
 
 #[test]
-fn retrying_raw_only_cannot_introduce_a_parsed_batch() -> Result<()> {
+fn retrying_raw_only_cannot_introduce_a_parsed_capture() -> Result<()> {
     let tmp = tempdir()?;
     let mut writer = ConversationStore::open(tmp.path())?;
     for _ in 0..2 {
-        let (seq, changes) = writer.apply(Batch::new(ID, 0), Some(start()), |_| unreachable!())?;
-        assert!(seq.is_none() && changes.is_empty());
+        let (seq, events) = writer.apply(ParsedCapture::new(ID, 0), Some(start()))?;
+        assert!(seq.is_none() && events.is_empty());
     }
     assert!(writer.record_issue(ID, 0, issue(), None).is_err());
     drop(writer);
@@ -420,20 +417,13 @@ fn mismatched_sources_and_missing_content_fail_before_publication() -> Result<()
         let mut writer = ConversationStore::open(tmp.path())?;
         let mut raw = chunk(sequence, 0, b"raw");
         raw.exchange_id = exchange;
-        assert!(
-            writer
-                .apply(request(), Some(raw), |_| unreachable!())
-                .is_err()
-        );
+        assert!(writer.apply(request(), Some(raw)).is_err());
     }
     let mut writer = ConversationStore::open(tmp.path())?;
-    let mut b = request();
-    b.content.pop();
-    assert!(
-        writer
-            .apply(b, Some(chunk(3, 0, b"raw")), |_| Ok(vec![model::opening()]))
-            .is_err()
-    );
+    let mut capture = request();
+    capture.content.pop();
+    capture.inputs.insert(0, started());
+    assert!(writer.apply(capture, Some(chunk(3, 0, b"raw"))).is_err());
     assert_eq!(count(&writer.store.db, "event"), 0);
     assert_eq!(count(&writer.store.db, "parsed_change"), 0);
     assert_eq!(std::fs::read_dir(tmp.path().join("blobs"))?.count(), 0);
@@ -444,13 +434,15 @@ fn mismatched_sources_and_missing_content_fail_before_publication() -> Result<()
 fn context_must_match_the_target_occurrence() -> Result<()> {
     let tmp = tempdir()?;
     let mut writer = ConversationStore::open(tmp.path())?;
-    let mut derived = model::opening();
-    derived.entries[0].target_id = derived.entries[1].target_id.clone();
-    assert!(
-        writer
-            .apply(request(), None, |_| Ok(vec![derived]))
-            .is_err()
-    );
+    let mut capture = request();
+    capture.inputs.insert(0, started());
+    let mut tracker = ConversationTracker::default();
+    let (mut updates, _) = tracker.apply(&ID.to_string(), &capture.inputs, |_| unreachable!())?;
+    let entries = &mut updates[0].entries;
+    entries[0].target_id = entries[1].target_id.clone();
+    let tx = writer.store.db.transaction()?;
+    assert!(rows::write_rows(&tx, &ID.to_string(), &updates[0]).is_err());
+    tx.rollback()?;
     assert_eq!(count(&writer.store.db, "step"), 0);
     assert_eq!(count(&writer.store.db, "parsed_change"), 0);
     Ok(())
@@ -477,8 +469,8 @@ fn ambiguous_candidates_are_immutable_and_versions_are_checked_on_retry() -> Res
     let db = Connection::open(path.join("store.db"))?;
     for sql in [
         "UPDATE parsed_change SET parser_version=2",
-        "UPDATE parsed_change SET parser_version=1, derivation_version=2",
-        "UPDATE parsed_change SET derivation_version=1,
+        "UPDATE parsed_change SET parser_version=1, tracker_version=2",
+        "UPDATE parsed_change SET tracker_version=1,
             inputs_json=json_set(inputs_json, '$[0].unexpected', 1)",
     ] {
         db.execute_batch(sql)?;

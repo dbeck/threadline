@@ -86,8 +86,25 @@ pub struct EntryRow {
     pub provenance: String,
 }
 
+#[derive(Debug)]
+pub struct Side {
+    pub turns: Vec<TurnRow>,
+    pub exchange_id: String,
+}
+
+#[derive(Debug)]
+pub struct Adopt {
+    pub orphans: Vec<String>,
+    pub to_session: String,
+    pub moves: Vec<(String, i64)>,
+    pub shifts: Vec<(String, i64)>,
+}
+
 #[derive(Debug, Default)]
-pub struct Derived {
+pub struct ConversationUpdate {
+    pub side: Option<Side>,
+    pub adopt: Option<Adopt>,
+    pub completed_session: Option<String>,
     pub session: Option<SessionRow>,
     pub terminated_turns: Vec<TurnRow>,
     pub turn: Option<TurnRow>,
@@ -97,7 +114,7 @@ pub struct Derived {
     pub entries: Vec<EntryRow>,
 }
 
-impl Derived {
+impl ConversationUpdate {
     pub(super) fn references<'a>(&'a self, refs: &mut BlobReferences<'a>) -> Result<()> {
         for step in &self.steps {
             refs.optional(&step.content_hash, step.bytes)?;
@@ -169,21 +186,59 @@ fn write_turn(tx: &rusqlite::Connection, turn: &TurnRow) -> Result<()> {
 pub fn write_rows(
     tx: &rusqlite::Transaction<'_>,
     exchange_id: &str,
-    derived: &Derived,
+    update: &ConversationUpdate,
 ) -> Result<()> {
-    if let Some(session) = &derived.session {
+    if let Some(side) = &update.side {
+        // Retrospective branch detection updates the side kinds and, when
+        // necessary, resumes the main turn the provisional branch replaced.
+        for turn in &side.turns {
+            tx.execute(
+                "UPDATE turn SET kind=?2, status=?3, end_reason=?4, ended_ts_us=?5 \
+                 WHERE turn_id=?1",
+                params![
+                    turn.turn_id,
+                    turn.kind,
+                    turn.status,
+                    turn.end_reason,
+                    turn.ended_ts_us
+                ],
+            )?;
+        }
+    }
+    if let Some(adopt) = &update.adopt {
+        for (turn_id, seq) in &adopt.moves {
+            tx.execute(
+                "UPDATE turn SET session_id=?2, seq=?3 WHERE turn_id=?1",
+                params![turn_id, adopt.to_session, seq],
+            )?;
+            tx.execute(
+                "UPDATE step SET session_id=?2 WHERE turn_id=?1",
+                params![turn_id, adopt.to_session],
+            )?;
+        }
+        for (turn_id, seq) in &adopt.shifts {
+            tx.execute(
+                "UPDATE turn SET seq=?2 WHERE turn_id=?1",
+                params![turn_id, seq],
+            )?;
+        }
+        for orphan in &adopt.orphans {
+            tx.execute("DELETE FROM session WHERE session_id=?1", params![orphan])?;
+        }
+    }
+    if let Some(session) = &update.session {
         write_session(tx, session)?;
     }
-    for turn in &derived.terminated_turns {
+    for turn in &update.terminated_turns {
         write_turn(tx, turn)?;
     }
-    if let Some(turn) = &derived.history_turn {
+    if let Some(turn) = &update.history_turn {
         write_turn(tx, turn)?;
     }
-    if let Some(turn) = &derived.turn {
+    if let Some(turn) = &update.turn {
         write_turn(tx, turn)?;
     }
-    for step in &derived.steps {
+    for step in &update.steps {
         tx.execute(
             "INSERT INTO step(step_id, turn_id, session_id, seq, kind, direction, parent_id,
                         content_hash, bytes, ts_us, position, provider_id, provider_index, call_id,
@@ -236,7 +291,7 @@ pub fn write_rows(
             ],
         )?;
     }
-    for section in &derived.sections {
+    for section in &update.sections {
         tx.execute(
             "INSERT INTO section(section_id, step_id, parent_id, position, kind, content_hash, bytes)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -251,7 +306,7 @@ pub fn write_rows(
             ],
         )?;
     }
-    for entry in &derived.entries {
+    for entry in &update.entries {
         let written = tx.execute(
             "INSERT INTO context_entry(context_entry_id, step_id, position, kind, target_id,
                         content_hash, provenance)

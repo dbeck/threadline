@@ -1,5 +1,7 @@
+mod events;
 mod input;
 mod rows;
+mod tracker;
 
 #[cfg(test)]
 mod tests;
@@ -13,14 +15,17 @@ use uuid::Uuid;
 
 use crate::capture::{RawAppend, sync_blob};
 use crate::{EventRecord, Store, blobs, ids, raw, schema};
-use input::ParsedEvent;
-use rows::Derived;
+pub use events::{ModelEvent, ModelEventKind};
+pub use input::*;
+use rows::ConversationUpdate;
+use tracker::ConversationTracker;
 
 /// Holds the exclusive writer lock. After a failed write, drop the writer
 /// and reopen the store before submitting more evidence.
 pub struct ConversationStore {
     store: Store,
     failed: bool,
+    tracker: Option<ConversationTracker>,
 }
 
 #[derive(Clone, Copy)]
@@ -48,16 +53,16 @@ pub struct CaptureIssue {
     pub candidates: Vec<String>,
 }
 
-struct Batch<'a> {
+pub struct ParsedCapture<'a> {
     exchange_id: Uuid,
     source_key: String,
-    inputs: Vec<ParsedEvent>,
+    pub inputs: Vec<ParsedEvent>,
     issues: Vec<(String, CaptureIssue)>,
     content: Vec<(&'a str, &'a [u8])>,
 }
 
-impl<'a> Batch<'a> {
-    fn new(exchange_id: Uuid, sequence: u64) -> Self {
+impl<'a> ParsedCapture<'a> {
+    pub fn new(exchange_id: Uuid, sequence: u64) -> Self {
         Self {
             exchange_id,
             source_key: raw::event_id(&exchange_id.to_string(), sequence),
@@ -67,7 +72,12 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn issue(&mut self, issue: CaptureIssue) {
+    pub fn add_content(&mut self, kind: &'a str, bytes: &'a [u8]) -> String {
+        self.content.push((kind, bytes));
+        blobs::hash(bytes)
+    }
+
+    pub fn issue(&mut self, issue: CaptureIssue) {
         let id = ids::issue(
             issue.ts_us,
             &self.exchange_id.to_string(),
@@ -84,10 +94,34 @@ impl<'a> Batch<'a> {
         self.issues.push((id, issue));
     }
 
+    fn check_issues(&self) -> Result<()> {
+        let references = self.inputs.iter().filter_map(|event| match event {
+            ParsedEvent::CaptureIssue { issue_id, ts_us } => Some((issue_id, *ts_us)),
+            _ => None,
+        });
+        ensure!(
+            references.eq(self.issues.iter().map(|(id, issue)| (id, issue.ts_us))),
+            "capture issue must be supplied through ParsedCapture::issue"
+        );
+        for (_, issue) in &self.issues {
+            ensure!(
+                (1..=64).contains(&issue.stage.len())
+                    && issue
+                        .stage
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && issue.detail.len() <= 512
+                    && !issue.detail.contains(char::is_control),
+                "invalid capture diagnostic"
+            );
+        }
+        Ok(())
+    }
+
     fn existing(&self, db: &Connection) -> Result<Option<i64>> {
         let row = db
             .query_row(
-                "SELECT change_seq, exchange_id, parser_version, derivation_version, inputs_json
+                "SELECT change_seq, exchange_id, parser_version, tracker_version, inputs_json
                  FROM parsed_change WHERE source_key=?1",
                 [&self.source_key],
                 |r| {
@@ -101,17 +135,48 @@ impl<'a> Batch<'a> {
                 },
             )
             .optional()?;
-        let Some((seq, exchange, parser, derivation, json)) = row else {
+        let Some((seq, exchange, parser_version, tracker_version, json)) = row else {
             return Ok(None);
         };
+        let recorded = serde_json::from_str::<Vec<ParsedEvent>>(&json)?;
         ensure!(
             exchange == self.exchange_id.to_string()
-                && parser == 1
-                && derivation == 1
-                && serde_json::from_str::<Vec<ParsedEvent>>(&json)? == self.inputs,
+                && parser_version == 1
+                && tracker_version == 1
+                && recorded.starts_with(&self.inputs),
             "conflicting parsed evidence for {}",
             self.source_key
         );
+        // Correlation issues are generated after attribution. A retry supplies
+        // the original facts and must not run attribution a second time.
+        for (offset, extra) in recorded[self.inputs.len()..].iter().enumerate() {
+            let ParsedEvent::CaptureIssue { issue_id, ts_us } = extra else {
+                anyhow::bail!("conflicting parsed evidence for {}", self.source_key);
+            };
+            let expected = ids::issue(
+                *ts_us,
+                &exchange,
+                &self.source_key,
+                self.inputs.len() + offset,
+                "correlation",
+                "ambiguous",
+                self.issues.len() + offset,
+            );
+            let generated: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM capture_issue WHERE issue_id=?1
+                 AND exchange_id=?2 AND ts_us=?3 AND stage='correlation' AND kind='ambiguous')",
+                params![issue_id, exchange, ts_us],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                generated && *issue_id == expected
+                    && self.inputs.iter().any(|input| {
+                        matches!(input, ParsedEvent::RequestComplete { ts_us: time, .. } if time == ts_us)
+                    }),
+                "conflicting parsed evidence for {}",
+                self.source_key
+            );
+        }
         for (id, issue) in &self.issues {
             let matches: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM capture_issue
@@ -180,16 +245,21 @@ impl<'a> Batch<'a> {
         Ok(append)
     }
 
-    fn checked_content(
-        &self,
-        store: &Store,
-        derived: &[Derived],
-        retry: bool,
-    ) -> Result<BTreeMap<String, (&'a str, &'a [u8])>> {
+    fn content_by_hash(&self) -> BTreeMap<String, (&'a str, &'a [u8])> {
         let mut content = BTreeMap::new();
         for &(kind, bytes) in &self.content {
             content.entry(blobs::hash(bytes)).or_insert((kind, bytes));
         }
+        content
+    }
+
+    fn check_content(
+        &self,
+        store: &Store,
+        content: &BTreeMap<String, (&str, &[u8])>,
+        updates: &[ConversationUpdate],
+        retry: bool,
+    ) -> Result<()> {
         let mut references = input::BlobReferences::default();
         for input in &self.inputs {
             input.check(&mut references)?;
@@ -200,8 +270,9 @@ impl<'a> Batch<'a> {
                 .all(|h| references.0.contains_key(h.as_str())),
             "unreferenced parsed content"
         );
-        for model in derived {
-            model.references(&mut references)?;
+
+        for update in updates {
+            update.references(&mut references)?;
         }
         for (hash, size) in &references.0 {
             let actual = match content.get(*hash) {
@@ -213,21 +284,21 @@ impl<'a> Batch<'a> {
                 "incorrect content length for {hash}"
             );
         }
-        Ok(content)
+        Ok(())
     }
 
     fn insert(
         &self,
         tx: &Transaction<'_>,
         exchange: &str,
-        derived: &[Derived],
+        updates: &[ConversationUpdate],
     ) -> Result<Option<i64>> {
         if self.inputs.is_empty() {
             return Ok(None);
         }
         tx.execute(
             "INSERT INTO parsed_change(source_key, exchange_id, parser_version,
-                                       derivation_version, inputs_json)
+                                       tracker_version, inputs_json)
              VALUES (?1, ?2, 1, 1, ?3)",
             params![
                 self.source_key,
@@ -236,8 +307,8 @@ impl<'a> Batch<'a> {
             ],
         )?;
         let position = tx.last_insert_rowid();
-        for model in derived {
-            rows::write_rows(tx, exchange, model)?;
+        for update in updates {
+            rows::write_rows(tx, exchange, update)?;
         }
         for (id, issue) in &self.issues {
             tx.execute(
@@ -271,9 +342,18 @@ impl CaptureIssue {
 
 impl ConversationStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let store = Store::open_writer(root.as_ref(), schema::Writer::Conversation)?;
+        let populated: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM parsed_change) OR EXISTS(SELECT 1 FROM session)
+             OR EXISTS(SELECT 1 FROM turn) OR EXISTS(SELECT 1 FROM step)
+             OR EXISTS(SELECT 1 FROM section) OR EXISTS(SELECT 1 FROM context_entry)",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(Self {
-            store: Store::open_writer(root.as_ref(), schema::Writer::Conversation)?,
+            store,
             failed: false,
+            tracker: (!populated).then(ConversationTracker::default),
         })
     }
 
@@ -286,63 +366,72 @@ impl ConversationStore {
         issue: CaptureIssue,
         raw: Option<EventRecord<'_>>,
     ) -> Result<i64> {
-        let mut batch = Batch::new(exchange_id, sequence);
-        batch.issue(issue);
-        let (position, _) = self.apply(batch, raw, |_| Ok(Vec::new()))?;
+        let mut capture = ParsedCapture::new(exchange_id, sequence);
+        capture.issue(issue);
+        let (position, _) = self.apply(capture, raw)?;
         position.context("missing issue position")
     }
 
-    fn apply(
+    /// Returns the committed change sequence and model events in delivery order.
+    /// Retrying an identical source returns its position without emitting events.
+    pub fn apply(
         &mut self,
-        batch: Batch<'_>,
+        capture: ParsedCapture<'_>,
         raw: Option<EventRecord<'_>>,
-        derive: impl FnOnce(&[ParsedEvent]) -> Result<Vec<Derived>>,
-    ) -> Result<(Option<i64>, Vec<Derived>)> {
+    ) -> Result<(Option<i64>, Vec<ModelEvent>)> {
         ensure!(!self.failed, "conversation writer failed");
-        // A panic during derivation can leave state ahead of the transaction.
+        // A panic can leave the tracker ahead of the transaction.
         self.failed = true;
-        let result = self.write(batch, raw, derive)?;
+        let result = self.write(capture, raw)?;
         self.failed = false;
         Ok(result)
     }
 
     fn write(
         &mut self,
-        batch: Batch<'_>,
+        mut capture: ParsedCapture<'_>,
         event: Option<EventRecord<'_>>,
-        derive: impl FnOnce(&[ParsedEvent]) -> Result<Vec<Derived>>,
-    ) -> Result<(Option<i64>, Vec<Derived>)> {
-        raw::validate_exchange_id(batch.exchange_id)?;
-        let exchange = batch.exchange_id.to_string();
+    ) -> Result<(Option<i64>, Vec<ModelEvent>)> {
+        raw::validate_exchange_id(capture.exchange_id)?;
+        let exchange = capture.exchange_id.to_string();
+        if let Some(tracker) = &self.tracker {
+            tracker.resolve_identity(&exchange, &mut capture.inputs);
+        }
+        capture.check_issues()?;
         let store = &mut self.store;
-        let existing = batch.existing(&store.db)?;
-        let raw = batch.check_raw(store, event, existing.is_some())?;
+        let existing = capture.existing(&store.db)?;
+        let raw = capture.check_raw(store, event, existing.is_some())?;
         if let Some(seq) = existing {
-            batch.checked_content(store, &[], true)?;
+            capture.check_content(store, &capture.content_by_hash(), &[], true)?;
             return Ok((Some(seq), Vec::new()));
         }
-        for (_, issue) in &batch.issues {
-            ensure!(
-                (1..=64).contains(&issue.stage.len())
-                    && issue
-                        .stage
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b == b'_')
-                    && issue.detail.len() <= 512
-                    && !issue.detail.contains(char::is_control),
-                "invalid capture diagnostic"
-            );
+        if capture.inputs.is_empty() && raw.is_none() {
+            ensure!(capture.content.is_empty(), "content without parsed input");
+            return Ok((None, Vec::new()));
         }
-        let derived = if batch.inputs.is_empty() {
-            ensure!(batch.content.is_empty(), "content without parsed input");
-            if raw.is_none() {
-                return Ok((None, Vec::new()));
-            }
+        let content = capture.content_by_hash();
+        let updates = if capture
+            .inputs
+            .iter()
+            .all(|input| matches!(input, ParsedEvent::CaptureIssue { .. }))
+        {
             Vec::new()
         } else {
-            derive(&batch.inputs)?
+            let tracker = self
+                .tracker
+                .as_mut()
+                .context("cannot resume attribution without restoring the populated store")?;
+            let (updates, issues) =
+                tracker.apply(&exchange, &capture.inputs, |hash| match content.get(hash) {
+                    Some((_, bytes)) => Ok(std::str::from_utf8(bytes)?.to_owned()),
+                    None => Ok(String::from_utf8(store.get(hash)?)?),
+                })?;
+            for issue in issues {
+                capture.issue(issue);
+            }
+            updates
         };
-        let content = batch.checked_content(store, &derived, false)?;
+        capture.check_content(store, &content, &updates, false)?;
         let raw_blob = match &raw {
             Some(event) => event.publish(store, sync_blob)?,
             None => None,
@@ -364,11 +453,15 @@ impl ConversationStore {
         for (kind, blob) in prepared {
             blob.register(&tx, kind)?;
         }
-        let position = batch.insert(&tx, &exchange, &derived)?;
+        let position = capture.insert(&tx, &exchange, &updates)?;
         if let Some(event) = raw {
             event.insert(&tx, raw_blob.as_ref())?;
         }
         tx.commit()?;
-        Ok((position, derived))
+        let mut events = Vec::new();
+        for update in updates {
+            update.events(&mut events);
+        }
+        Ok((position, events))
     }
 }

@@ -4,7 +4,7 @@ mod blobs;
 pub mod canonical;
 mod capture;
 mod context;
-mod conversation;
+pub mod conversation;
 pub mod ids;
 mod lock;
 pub mod raw;
