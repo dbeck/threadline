@@ -1,4 +1,7 @@
 pub mod decode;
+mod openai;
+
+pub use openai::OpenAiCapture;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,7 +10,7 @@ use serde_json::{Value, json};
 use threadline_store::conversation::HarnessIdentity;
 use threadline_store::{CaptureStore, EventBlob, EventRecord, raw};
 use threadline_transport::events::{
-    BodySummary, ContentHeaders, EventKind, EventReceiver, Failure, TransportEvent,
+    BodySummary, ContentHeaders, EventKind, EventReceiver, Failure, RequestHeaders, TransportEvent,
 };
 
 pub fn record(receiver: &mut EventReceiver, store: &mut CaptureStore) -> Result<()> {
@@ -68,6 +71,15 @@ fn cause_name(cause: Failure) -> &'static str {
     }
 }
 
+fn identity(headers: &RequestHeaders) -> Option<HarnessIdentity> {
+    HarnessIdentity::from_headers(
+        headers
+            .session_headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str())),
+    )
+}
+
 fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
     use EventKind::*;
     let (type_name, payload, chunk) = match &event.kind {
@@ -84,9 +96,7 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
                 "path": path,
                 "content_headers": raw_content_headers(content_headers),
                 "connection_id": connection_id.to_string(),
-                "identity": HarnessIdentity::from_headers(
-                    headers.session_headers.iter().map(|(name, value)| (*name, value.as_str()))
-                ),
+                "identity": identity(headers),
                 "user_agent": headers.user_agent,
                 "sdk_fingerprint": headers.sdk_fingerprint,
                 "retry_count": headers.retry_count,

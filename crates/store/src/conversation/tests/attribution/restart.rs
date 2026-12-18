@@ -30,21 +30,21 @@ fn checkpoint_position(db: &Connection) -> Result<i64> {
     )
 }
 
-fn call_request(n: u64, prompt: &'static str, content: &'static str) -> ParsedCapture<'static> {
+fn call_request(n: u64, prompt: &str, content: &str) -> ParsedCapture {
     let mut capture = exchange(n, "a", Some("h"), &[("user", prompt)]);
     invoke(&mut capture, "reuse", 0, content);
     complete(&mut capture, vec![], Some("tool_calls"));
     capture
 }
 
-fn tool_result(n: u64, output: &'static str) -> ParsedCapture<'static> {
+fn tool_result(n: u64, output: &str) -> ParsedCapture {
     let mut capture = exchange(n, "b", Some("h"), &[]);
     result(&mut capture, "reuse", output);
     answer(&mut capture, "done");
     capture
 }
 
-fn with_body_key(n: u64, header: Option<&str>, prompt: &'static str) -> ParsedCapture<'static> {
+fn with_body_key(n: u64, header: Option<&str>, prompt: &str) -> ParsedCapture {
     let mut capture = exchange(n, &format!("c{n}"), header, &[("user", prompt)]);
     if let ParsedEvent::RequestComplete { identity, .. } = &mut capture.inputs[1] {
         *identity = HarnessIdentity::from_cache_key("body");
@@ -53,7 +53,7 @@ fn with_body_key(n: u64, header: Option<&str>, prompt: &'static str) -> ParsedCa
     capture
 }
 
-fn scenarios(name: &str) -> Vec<ParsedCapture<'static>> {
+fn scenarios(name: &str) -> Vec<ParsedCapture> {
     match name {
         "side" => {
             let side = |n| {
@@ -179,11 +179,11 @@ fn scenarios(name: &str) -> Vec<ParsedCapture<'static>> {
             if let ParsedEvent::ExchangeStarted { identity, .. } = &mut two.inputs[0] {
                 identity.as_mut().unwrap().harness_id = "two".into();
             }
-            answer(&mut one, "answer");
+            complete(&mut one, vec![section("Prose", "answer")], Some("stop"));
             answer(&mut two, "answer");
             let mut finish = ParsedCapture::new(ID, 1);
             finish.inputs.push(one.inputs.pop().unwrap());
-            finish.content.push(one.content.pop().unwrap());
+            finish.add_content("section", b"answer");
             let next = exchange(
                 3,
                 "shared",

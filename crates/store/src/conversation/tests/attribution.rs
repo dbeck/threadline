@@ -11,7 +11,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn write(&mut self, capture: ParsedCapture<'_>) -> Result<Vec<ModelEvent>> {
+    fn write(&mut self, capture: ParsedCapture) -> Result<Vec<ModelEvent>> {
         let raw = self.retain.then(|| EventRecord {
             exchange_id: capture.exchange_id,
             ..start()
@@ -62,8 +62,8 @@ fn exchange(
     n: u64,
     connection: &str,
     harness: Option<&str>,
-    input_messages: &[(&str, &'static str)],
-) -> ParsedCapture<'static> {
+    input_messages: &[(&str, &str)],
+) -> ParsedCapture {
     let id = Uuid::from_u128(ID.as_u128() + n as u128 - 1);
     let mut capture = ParsedCapture::new(id, 0);
     let mut begin = started();
@@ -87,7 +87,7 @@ fn exchange(
     let mut messages = Vec::new();
     for (role, text) in input_messages {
         let bytes = text.as_bytes();
-        capture.content.push(("text", bytes));
+        capture.add_content("text", bytes);
         messages.push(message(role, bytes));
     }
     capture.inputs.push(ParsedEvent::RequestComplete {
@@ -104,7 +104,7 @@ fn exchange(
     capture
 }
 
-fn request_of<'a>(capture: &'a mut ParsedCapture<'_>) -> &'a mut Request {
+fn request_of(capture: &mut ParsedCapture) -> &mut Request {
     let ParsedEvent::RequestComplete {
         request: Some(request),
         ..
@@ -124,7 +124,7 @@ fn section(kind: &str, text: &str) -> Section {
     }
 }
 
-fn complete(capture: &mut ParsedCapture<'_>, sections: Vec<Section>, reason: Option<&str>) {
+fn complete(capture: &mut ParsedCapture, sections: Vec<Section>, reason: Option<&str>) {
     let ParsedEvent::RequestComplete { ts_us, .. } = capture.inputs[1] else {
         unreachable!()
     };
@@ -143,13 +143,13 @@ fn complete(capture: &mut ParsedCapture<'_>, sections: Vec<Section>, reason: Opt
     });
 }
 
-fn answer(capture: &mut ParsedCapture<'static>, text: &'static str) {
-    capture.content.push(("section", text.as_bytes()));
+fn answer(capture: &mut ParsedCapture, text: &str) {
+    capture.add_content("section", text.as_bytes());
     complete(capture, vec![section("Prose", text)], Some("stop"));
 }
 
-fn partial(capture: &mut ParsedCapture<'static>, text: &'static str) {
-    capture.content.push(("section", text.as_bytes()));
+fn partial(capture: &mut ParsedCapture, text: &str) {
+    capture.add_content("section", text.as_bytes());
     capture.inputs.push(ParsedEvent::UpstreamFailed {
         ts_us: T + 50_000,
         sections: vec![section("Prose", text)],
@@ -317,11 +317,9 @@ fn tied_histories_need_connection_evidence_and_record_ambiguity_once() -> Result
 fn field_thinking_is_observable_but_only_inline_thinking_is_carried() -> Result<()> {
     both(|f| {
         let mut first = exchange(1, "a", None, &[("user", "one")]);
-        first.content.extend([
-            ("section", &b"hidden"[..]),
-            ("section", b"inline"),
-            ("section", b"answer"),
-        ]);
+        first.add_content("section", b"hidden");
+        first.add_content("section", b"inline");
+        first.add_content("section", b"answer");
         complete(
             &mut first,
             vec![
@@ -412,7 +410,7 @@ fn no_connection_id_cannot_break_a_tie() -> Result<()> {
                 request_of(&mut capture)
                     .messages
                     .push(message("user", b"next"));
-                capture.content.push(("text", b"next"));
+                capture.add_content("text", b"next");
             }
             f.write(capture)?;
         }
@@ -425,7 +423,7 @@ fn no_connection_id_cannot_break_a_tie() -> Result<()> {
 #[test]
 fn branch_correction_precedes_steps_and_does_not_repeat_completion() -> Result<()> {
     both(|f| {
-        let send = |n, conn, messages: &[(&str, &'static str)], reply| {
+        let send = |n, conn, messages: &[(&str, &str)], reply| {
             let mut capture = exchange(n, conn, None, messages);
             if let ParsedEvent::ExchangeStarted { protocol, .. } = &mut capture.inputs[0] {
                 *protocol = "anthropic".into();

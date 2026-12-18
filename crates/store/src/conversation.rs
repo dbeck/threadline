@@ -58,15 +58,15 @@ pub struct CaptureIssue {
     pub candidates: Vec<String>,
 }
 
-pub struct ParsedCapture<'a> {
+pub struct ParsedCapture {
     exchange_id: Uuid,
     source_key: String,
     pub inputs: Vec<ParsedEvent>,
     issues: Vec<(String, CaptureIssue)>,
-    content: Vec<(&'a str, &'a [u8])>,
+    content: BTreeMap<String, (String, Vec<u8>)>,
 }
 
-impl<'a> ParsedCapture<'a> {
+impl ParsedCapture {
     pub fn new(exchange_id: Uuid, sequence: u64) -> Self {
         Self::from_source(
             exchange_id,
@@ -80,13 +80,17 @@ impl<'a> ParsedCapture<'a> {
             source_key,
             inputs: Vec::new(),
             issues: Vec::new(),
-            content: Vec::new(),
+            content: BTreeMap::new(),
         }
     }
 
-    pub fn add_content(&mut self, kind: &'a str, bytes: &'a [u8]) -> String {
-        self.content.push((kind, bytes));
-        blobs::hash(bytes)
+    pub fn add_content(&mut self, kind: &str, bytes: impl Into<Vec<u8>>) -> String {
+        let bytes = bytes.into();
+        let hash = blobs::hash(&bytes);
+        self.content
+            .entry(hash.clone())
+            .or_insert_with(|| (kind.to_owned(), bytes));
+        hash
     }
 
     pub fn issue(&mut self, issue: CaptureIssue) {
@@ -257,18 +261,9 @@ impl<'a> ParsedCapture<'a> {
         Ok(append)
     }
 
-    fn content_by_hash(&self) -> BTreeMap<String, (&'a str, &'a [u8])> {
-        let mut content = BTreeMap::new();
-        for &(kind, bytes) in &self.content {
-            content.entry(blobs::hash(bytes)).or_insert((kind, bytes));
-        }
-        content
-    }
-
     fn check_content(
         &self,
         store: &Store,
-        content: &BTreeMap<String, (&str, &[u8])>,
         updates: &[ConversationUpdate],
         retry: bool,
     ) -> Result<()> {
@@ -277,7 +272,7 @@ impl<'a> ParsedCapture<'a> {
             input.check(&mut references)?;
         }
         ensure!(
-            content
+            self.content
                 .keys()
                 .all(|h| references.0.contains_key(h.as_str())),
             "unreferenced parsed content"
@@ -287,7 +282,7 @@ impl<'a> ParsedCapture<'a> {
             update.references(&mut references)?;
         }
         for (hash, size) in &references.0 {
-            let actual = match content.get(*hash) {
+            let actual = match self.content.get(*hash) {
                 Some((_, bytes)) if !retry => bytes.len(),
                 _ => store.get(hash)?.len(),
             };
@@ -421,7 +416,7 @@ impl ConversationStore {
     /// Retrying an identical source returns its position without emitting events.
     pub fn apply(
         &mut self,
-        capture: ParsedCapture<'_>,
+        capture: ParsedCapture,
         raw: Option<EventRecord<'_>>,
     ) -> Result<(Option<i64>, Vec<ModelEvent>)> {
         ensure!(!self.failed, "conversation writer failed");
@@ -434,7 +429,7 @@ impl ConversationStore {
 
     fn write(
         &mut self,
-        mut capture: ParsedCapture<'_>,
+        mut capture: ParsedCapture,
         event: Option<EventRecord<'_>>,
     ) -> Result<(Option<i64>, Vec<ModelEvent>)> {
         raw::validate_exchange_id(capture.exchange_id)?;
@@ -446,14 +441,13 @@ impl ConversationStore {
         let existing = capture.existing(&store.db)?;
         let raw = capture.check_raw(store, event, existing.is_some())?;
         if let Some(seq) = existing {
-            capture.check_content(store, &capture.content_by_hash(), &[], true)?;
+            capture.check_content(store, &[], true)?;
             return Ok((Some(seq), Vec::new()));
         }
         if capture.inputs.is_empty() && raw.is_none() {
             ensure!(capture.content.is_empty(), "content without parsed input");
             return Ok((None, Vec::new()));
         }
-        let content = capture.content_by_hash();
         let (updates, issues) = self.tracker.apply(
             &exchange,
             &capture.inputs,
@@ -463,7 +457,7 @@ impl ConversationStore {
                     .iter()
                     .any(|(key, issue)| key == id && matches!(issue.kind, IssueKind::Interrupted)))
             },
-            |hash| match content.get(hash) {
+            |hash| match capture.content.get(hash) {
                 Some((_, bytes)) => Ok(std::str::from_utf8(bytes)?.to_owned()),
                 None => Ok(String::from_utf8(store.get(hash)?)?),
             },
@@ -471,17 +465,17 @@ impl ConversationStore {
         for issue in issues {
             capture.issue(issue);
         }
-        capture.check_content(store, &content, &updates, false)?;
+        capture.check_content(store, &updates, false)?;
         let raw_blob = match &raw {
             Some(event) => event.publish(store, sync_blob)?,
             None => None,
         };
         let mut prepared = Vec::new();
-        for (hash, (kind, bytes)) in content {
+        for (hash, (kind, bytes)) in std::mem::take(&mut capture.content) {
             if raw_blob.as_ref().is_some_and(|blob| blob.hash == hash) {
                 continue;
             }
-            let blob = store.prepare_blob(hash, bytes)?;
+            let blob = store.prepare_blob(hash, &bytes)?;
             if !blob.indexed {
                 sync_blob(&store.root.join("blobs").join(&blob.relative), &store.root)?;
                 prepared.push((kind, blob));
@@ -491,7 +485,7 @@ impl ConversationStore {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (kind, blob) in prepared {
-            blob.register(&tx, kind)?;
+            blob.register(&tx, &kind)?;
         }
         let position = capture.insert(&tx, &exchange, &updates)?;
         if let Some(event) = raw {

@@ -123,20 +123,18 @@ fn call(index: i64, id: &str) -> Call {
     }
 }
 
-fn request() -> ParsedCapture<'static> {
+fn request() -> ParsedCapture {
     let mut capture = ParsedCapture::new(ID, 3);
-    capture.content = vec![
-        ("text", b"guide"),
-        ("text", b"old"),
-        ("text", b"a<think>b</think>c"),
-        ("text", b"a"),
-        ("text", b"b"),
-        ("text", b"c"),
-        ("call", b"read\n{}"),
-        ("tool_output", b"ok\r\n"),
-        ("tool_output", b"ok\n"),
-        ("text", b"now"),
-    ];
+    capture.add_content("text", b"guide");
+    capture.add_content("text", b"old");
+    capture.add_content("text", b"a<think>b</think>c");
+    capture.add_content("text", b"a");
+    capture.add_content("text", b"b");
+    capture.add_content("text", b"c");
+    capture.add_content("call", b"read\n{}");
+    capture.add_content("tool_output", b"ok\r\n");
+    capture.add_content("tool_output", b"ok\n");
+    capture.add_content("text", b"now");
     let mut answer = message("assistant", b"a<think>b</think>c");
     answer.runs = vec![
         run(b"a"),
@@ -253,7 +251,7 @@ fn source_retries_are_checked_before_tracking_or_publication() -> Result<()> {
                 call: call(1, "b"),
             },
         ];
-        capture.content.push(("call", b"read\n{}"));
+        capture.add_content("call", b"read\n{}");
         capture
     };
     assert_eq!(store.apply(ParsedCapture::new(ID, 0), None)?.0, None);
@@ -427,7 +425,7 @@ fn mismatched_sources_and_missing_content_fail_before_publication() -> Result<()
     }
     let mut writer = ConversationStore::open(tmp.path())?;
     let mut capture = request();
-    capture.content.pop();
+    assert!(capture.content.remove(&blobs::hash(b"now")).is_some());
     capture.inputs.insert(0, started());
     assert!(writer.apply(capture, Some(chunk(3, 0, b"raw"))).is_err());
     assert_eq!(count(&writer.store.db, "event"), 0);

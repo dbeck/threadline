@@ -1,23 +1,17 @@
 use super::*;
 
-pub(super) fn invoke(
-    capture: &mut ParsedCapture<'static>,
-    id: &str,
-    index: i64,
-    content: &'static str,
-) {
+pub(super) fn invoke(capture: &mut ParsedCapture, id: &str, index: i64, content: &str) {
     let mut tool = call(index, id);
-    tool.content_hash = blobs::hash(content.as_bytes());
+    tool.content_hash = capture.add_content("call", content);
     tool.bytes = content.len() as i64;
-    capture.content.push(("call", content.as_bytes()));
     capture.inputs.push(ParsedEvent::ToolCall {
         ts_us: T,
         call: tool,
     });
 }
 
-pub(super) fn result(capture: &mut ParsedCapture<'static>, id: &str, output: &'static str) {
-    capture.content.push(("tool_output", output.as_bytes()));
+pub(super) fn result(capture: &mut ParsedCapture, id: &str, output: &str) {
+    capture.add_content("tool_output", output.as_bytes());
     request_of(capture).messages.push(RequestMessage {
         tool_call_id: Some(id.into()),
         ..message("tool", output.as_bytes())
@@ -72,7 +66,7 @@ fn replayed_call_matches_canonical_content_and_keeps_adjacent_prose() -> Result<
                 ..call(i as i64, if i == 0 { "renamed" } else { "changed" })
             });
         }
-        next.content.push(("call", CHANGED.as_bytes()));
+        next.add_content("call", CHANGED.as_bytes());
         f.write(next)?;
         assert_eq!(
             f.rows("SELECT kind,provider_id FROM step ORDER BY seq")?,
@@ -188,7 +182,7 @@ fn pending_calls_flush_once_on_failure_and_explicit_sections_keep_their_order() 
         let mut next = exchange(2, "other", None, &[]);
         result(&mut next, "a", "ok");
         invoke(&mut next, "b", 1, "read\n{}");
-        next.content.push(("section", b"after"));
+        next.add_content("section", b"after");
         let call = Section {
             provider_id: Some("b".into()),
             provider_index: Some(1),

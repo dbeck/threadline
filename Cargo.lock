@@ -985,9 +985,13 @@ dependencies = [
  "anyhow",
  "brotli",
  "flate2",
+ "rusqlite",
+ "serde",
  "serde_json",
+ "tempfile",
  "threadline-store",
  "threadline-transport",
+ "uuid",
  "zstd",
 ]
 

@@ -1,6 +1,6 @@
 use super::*;
 
-fn response() -> ParsedCapture<'static> {
+fn response() -> ParsedCapture {
     let mut capture = ParsedCapture::new(ID, 4);
     let ts_us = 1_200_000;
     let hash = capture.add_content("section", b"yes");
@@ -23,6 +23,41 @@ fn response() -> ParsedCapture<'static> {
         extra_hash: None,
     });
     capture
+}
+
+#[test]
+fn repeated_content_keeps_the_first_kind_after_the_source_buffer_is_reused() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = ConversationStore::open(dir.path())?;
+    let mut capture = ParsedCapture::new(ID, 0);
+    let mut buffer = b"guide".to_vec();
+    let hash = capture.add_content("text", buffer.as_slice());
+    buffer.fill(0);
+    assert_eq!(capture.add_content("section", String::from("guide")), hash);
+    assert_eq!(capture.content.len(), 1);
+
+    capture.inputs.push(started());
+    capture.inputs.push(ParsedEvent::RequestComplete {
+        ts_us: T,
+        complete: true,
+        body_bytes: 60,
+        identity: None,
+        request: Some(Box::new(Request {
+            messages: vec![message("user", b"guide")],
+            ..Default::default()
+        })),
+    });
+    store.apply(capture, None)?;
+    assert_eq!(store.store.get(&hash)?, b"guide");
+    let kind: String =
+        store
+            .store
+            .db
+            .query_row("SELECT kind FROM blob WHERE hash=?1", [hash], |row| {
+                row.get(0)
+            })?;
+    assert_eq!(kind, "text");
+    Ok(())
 }
 
 fn write_conversation(store: &mut ConversationStore, retain: bool) -> Result<()> {

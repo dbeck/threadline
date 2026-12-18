@@ -4,21 +4,21 @@ pub(super) const ANSWER: &str = "## Goal\nCompact the history.";
 const SUMMARY: &str = "The conversation history before this point was compacted into the following summary:\n<summary>\n## Goal\nCompact the history.\n</summary>";
 const PROMPT: &str = "<conversation>\nthe older talk\n</conversation>\n\nUpdate the summary.";
 
-pub(super) fn compaction(n: u64) -> ParsedCapture<'static> {
+pub(super) fn compaction(n: u64) -> ParsedCapture {
     let mut capture = exchange(n, "c2", None, &[("user", PROMPT)]);
-    capture.content.push(("block", b"\nthe older talk"));
+    let content_hash = capture.add_content("block", b"\nthe older talk");
     let message = &mut request_of(&mut capture).messages[0];
     message.compaction_turn = true;
     message.blocks.push(Block {
         kind: "Conversation".into(),
-        content_hash: blobs::hash(b"\nthe older talk"),
+        content_hash,
         bytes: 15,
         extra_hash: None,
     });
     capture
 }
 
-pub(super) fn carrying(n: u64) -> ParsedCapture<'static> {
+pub(super) fn carrying(n: u64) -> ParsedCapture {
     let mut capture = exchange(
         n,
         "c3",
@@ -26,10 +26,10 @@ pub(super) fn carrying(n: u64) -> ParsedCapture<'static> {
         &[("user", SUMMARY), ("user", "continue")],
     );
     let text = b"\n## Goal\nCompact the history.";
-    capture.content.push(("block", text));
+    let content_hash = capture.add_content("block", text);
     request_of(&mut capture).messages[0].blocks.push(Block {
         kind: "Summary".into(),
-        content_hash: blobs::hash(text),
+        content_hash,
         bytes: text.len() as i64,
         extra_hash: None,
     });
@@ -62,11 +62,9 @@ fn adoption_preserves_ids_and_the_next_request_uses_the_current_history() -> Res
         assert_ne!(standalone[0].session_id, events[0].session_id);
         assert_eq!(inputs(f.db(), 2)?, original);
         let mut next = carrying(4);
-        next.content.extend([
-            ("text", &b"ok"[..]),
-            ("text", b"intervening"),
-            ("text", b"next"),
-        ]);
+        next.add_content("text", b"ok");
+        next.add_content("text", b"intervening");
+        next.add_content("text", b"next");
         request_of(&mut next).messages.extend([
             message("assistant", b"ok"),
             message("assistant", b"intervening"),
@@ -129,8 +127,8 @@ fn only_a_complete_standalone_answer_carried_verbatim_is_adoptable() -> Result<(
             f.write(compact)?;
             if case == "mixed" {
                 let mut work = compaction(2);
-                work.content
-                    .extend([("text", ANSWER.as_bytes()), ("text", b"ordinary work")]);
+                work.add_content("text", ANSWER);
+                work.add_content("text", b"ordinary work");
                 request_of(&mut work).messages.extend([
                     message("assistant", ANSWER.as_bytes()),
                     message("user", b"ordinary work"),

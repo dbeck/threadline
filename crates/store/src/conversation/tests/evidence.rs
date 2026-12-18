@@ -1,6 +1,6 @@
 use super::*;
 
-fn persist(writer: &mut ConversationStore, capture: ParsedCapture<'_>, seq: i64) -> Result<()> {
+fn persist(writer: &mut ConversationStore, capture: ParsedCapture, seq: i64) -> Result<()> {
     let expected = capture.inputs.clone();
     let (position, _) = writer.apply(capture, None)?;
     assert_eq!(position, Some(seq));
@@ -64,14 +64,12 @@ fn growing_histories_share_content_and_preserve_request_metadata() -> Result<()>
         }
         capture.inputs.push(begin);
         if seq == 1 {
-            capture.content = vec![
-                ("text", b"again"),
-                ("params", params),
-                ("tools", tools),
-                ("provider_context", context),
-                ("extra", extra),
-                ("block", b"x\r\n"),
-            ];
+            capture.add_content("text", b"again");
+            capture.add_content("params", params);
+            capture.add_content("tools", tools);
+            capture.add_content("provider_context", context);
+            capture.add_content("extra", extra);
+            capture.add_content("block", b"x\r\n");
         }
         let mut user_message = message("user", b"again");
         user_message.opens_turn = Some(false);
@@ -167,8 +165,8 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
             },
         },
     ];
-    first.content.push(("extra", call_fields));
-    first.content.push(("call", b"read\n{}"));
+    first.add_content("extra", call_fields);
+    first.add_content("call", b"read\n{}");
     persist(&mut writer, first, 1)?;
 
     assert!(
@@ -176,7 +174,8 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
     );
     let signed = br#"[{"type":"thinking","thinking":"abc","signature":"AA=="}]"#;
     let mut capture = ParsedCapture::new(ID, 1);
-    capture.content = vec![("provider_message", signed), ("text", b"abc")];
+    capture.add_content("provider_message", signed);
+    capture.add_content("text", b"abc");
     let sections = vec![
         Section {
             kind: "Thinking".into(),
@@ -216,7 +215,7 @@ fn pending_calls_provider_blocks_and_thread_suffix_survive_without_raw() -> Resu
     {
         usage.extra_hash = Some(blobs::hash(usage_fields));
     }
-    capture.content.push(("extra", usage_fields));
+    capture.add_content("extra", usage_fields);
     capture.inputs.push(complete);
     persist(&mut writer, capture, 2)?;
     assert_eq!(writer.store.get(&blobs::hash(signed))?, signed);
@@ -245,7 +244,8 @@ fn provider_errors_and_partial_transport_failures_remain_distinct_without_steps(
     persist(&mut writer, rejected, 1)?;
 
     let mut partial = ParsedCapture::new(OTHER, 0);
-    partial.content = vec![("text", b"a"), ("text", b"b")];
+    partial.add_content("text", b"a");
+    partial.add_content("text", b"b");
     let sections = [("Prose", b"a"), ("InlineThinking", b"b")].map(|(kind, text)| Section {
         kind: kind.into(),
         content_hash: blobs::hash(text),
