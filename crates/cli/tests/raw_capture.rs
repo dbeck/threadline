@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command as AsyncCommand};
 use tokio::time::{sleep, timeout};
 
-#[path = "common/encoding.rs"]
+#[path = "../../../tests/encoding.rs"]
 mod encoding;
 use encoding::encode;
 
@@ -299,15 +299,39 @@ async fn capture_binary_exchange() -> Result<()> {
     let origin = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", origin.local_addr()?);
     let proxy = Proxy::start(&root, &url, true).await?;
-    let mut client=proxy.request(b"POST /data?private=1 HTTP/1.1\r\nHost: local\r\nConnection: close\r\nAuthorization: private\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\n\x00\xffbc").await?;
-    let mut upstream = peer(&origin).await?;
+    let mut client = proxy
+        .request(
+            b"POST /data?private=1 HTTP/1.1\r\nHost: local\r\n\
+              Connection: close, session_id, x-stainless-runtime\r\n\
+              Authorization: private\r\nCookie: private\r\nX-API-Key: private\r\nX-Other: private\r\n\
+              session_id: private\r\nX-Session-Id: private\r\nX-Session-Affinity: private\r\n\
+              X-Client-Request-Id: \r\nX-Client-Request-Id: chosen\r\nUser-Agent: agent/1\r\n\
+              X-Stainless-Package-Version: 1.2\r\nX-Stainless-Lang: js\r\nX-Stainless-Arch: arm\r\n\
+              X-Stainless-Runtime: private\r\nX-Stainless-Retry-Count: 2\r\n\
+              Content-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\n\x00\xffbc",
+        )
+        .await?;
+    let mut upstream = BufReader::new(origin.accept().await?.0);
+    let sent = headers(&mut upstream).await?.to_ascii_lowercase();
+    assert!(sent.contains("/data?private=1"));
+    assert!(sent.contains("authorization: private"));
+    assert!(!sent.contains("session_id:"));
     let mut request = [0; 4];
     upstream.read_exact(&mut request).await?;
     // A gzip member containing an empty body.
     let gzip = [
         31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    upstream.get_mut().write_all(b"HTTP/1.1 429 Limited\r\nTransfer-Encoding: chunked\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\nTrailer: X-End\r\n\r\n14\r\n").await?;
+    upstream
+        .get_mut()
+        .write_all(
+            b"HTTP/1.1 429 Limited\r\nTransfer-Encoding: chunked\r\n\
+              Connection: minimax-request-id\r\nMinimax-Request-Id: private\r\n\
+              Request-Id: private\r\nX-MM-Request-Id: provider\r\nSet-Cookie: private\r\n\
+              alb_request_id: lb\r\nalb_receive_time: 1720000000.125\r\n\
+              Content-Encoding: identity\r\nContent-Encoding: gzip\r\nTrailer: X-End\r\n\r\n14\r\n",
+        )
+        .await?;
     upstream.get_mut().write_all(&gzip).await?;
     upstream
         .get_mut()
@@ -333,6 +357,30 @@ async fn capture_binary_exchange() -> Result<()> {
         true,
         &["--decode"],
     )?;
+    let start = &records[0].payload;
+    assert_eq!(
+        uuid::Uuid::parse_str(start["connection_id"].as_str().unwrap())?.get_version_num(),
+        7
+    );
+    assert_eq!(
+        start["identity"],
+        json!({"source":"x-client-request-id","harness_id":"chosen"})
+    );
+    assert_eq!(start["user_agent"], "agent/1");
+    assert_eq!(
+        start["sdk_fingerprint"],
+        "arch=arm; lang=js; package_version=1.2"
+    );
+    assert_eq!(start["retry_count"], 2);
+    let response = &records
+        .iter()
+        .find(|row| row.kind == "raw_response_started")
+        .unwrap()
+        .payload;
+    assert_eq!(response["provider_request_id"], "provider");
+    assert_eq!(response["lb_request_id"], "lb");
+    assert_eq!(response["provider_receive_time"], "1720000000.125");
+    assert_eq!(request, *b"\x00\xffbc");
     assert_eq!(body(&records, "raw_request_chunk"), request);
     assert_eq!(body(&records, "raw_response_chunk"), gzip);
     assert_eq!(records.last().unwrap().kind, "raw_completed");

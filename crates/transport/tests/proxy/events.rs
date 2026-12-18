@@ -61,6 +61,66 @@ async fn chunks(
 }
 
 #[tokio::test]
+async fn connection_id_follows_the_client_socket_across_exchanges() -> Result<()> {
+    bounded(async {
+        let origin = listener().await?;
+        let events = TransportEvents::default();
+        let mut reader = events.subscribe(8, 3)?;
+        let proxy = start_with_events(origin.local_addr()?, events).await?;
+        let mut connections = Vec::new();
+        let mut exchanges = std::collections::HashSet::new();
+        for requests in [2, 1] {
+            let mut client = BufReader::new(tokio::net::TcpStream::connect(proxy.addr).await?);
+            for _ in 0..requests {
+                client
+                    .get_mut()
+                    .write_all(b"GET / HTTP/1.1\r\nHost: local\r\n\r\n")
+                    .await?;
+                let mut peer = BufReader::new(origin.accept().await?.0);
+                headers(&mut peer).await?;
+                // Close each upstream socket independently of the client connection.
+                peer.get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await?;
+                assert!(headers(&mut client).await?.starts_with("HTTP/1.1 204"));
+                let start = next(&mut reader).await?;
+                let EventKind::RequestStarted {
+                    connection_id,
+                    headers,
+                    ..
+                } = start.kind
+                else {
+                    anyhow::bail!("missing request start")
+                };
+                assert_eq!(connection_id.get_version_num(), 7);
+                assert_ne!(connection_id, start.exchange_id);
+                assert!(headers.session_headers.is_empty());
+                assert!(exchanges.insert(start.exchange_id));
+                connections.push(connection_id);
+                assert!(matches!(
+                    next(&mut reader).await?.kind,
+                    EventKind::RequestComplete { bytes: 0 }
+                ));
+                assert!(matches!(
+                    next(&mut reader).await?.kind,
+                    EventKind::ResponseStarted { .. }
+                ));
+                assert!(matches!(
+                    next(&mut reader).await?.kind,
+                    EventKind::Completed { .. }
+                ));
+            }
+        }
+        assert_eq!(connections[0], connections[1]);
+        assert_ne!(connections[1], connections[2]);
+        proxy.shutdown.send(()).unwrap();
+        proxy.task.await??;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn observes_both_prefixes_before_the_suffix_and_preserves_encoded_bytes() -> Result<()> {
     bounded(async {
         let origin = listener().await?;
@@ -109,6 +169,7 @@ async fn observes_both_prefixes_before_the_suffix_and_preserves_encoded_bytes() 
         let EventKind::ResponseStarted {
             status,
             content_headers,
+            ..
         } = response.kind
         else {
             anyhow::bail!("missing response headers")

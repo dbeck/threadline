@@ -1,6 +1,7 @@
 pub mod events;
 mod exchange;
 mod forward;
+mod headers;
 mod upstream;
 
 pub use upstream::Upstream;

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use threadline_store::{CaptureStore, EventBlob, EventRecord, Store};
 use uuid::Uuid;
 
-#[path = "common/encoding.rs"]
+#[path = "../../../tests/encoding.rs"]
 mod encoding;
 use encoding::encode;
 

@@ -16,7 +16,7 @@ use tower::timeout::Timeout;
 use tower::{ServiceExt, util::BoxCloneSyncService};
 
 use crate::Upstream;
-use crate::events::{ContentHeaders, Failure};
+use crate::events::Failure;
 use crate::exchange::{ConnectionEvents, Direction, Exchange};
 use tokio_util::sync::PollSemaphore;
 
@@ -98,11 +98,7 @@ impl Forwarder {
                 parts.extensions.clear();
                 if let Some(exchange) = &exchange {
                     exchange
-                        .response(
-                            parts.status,
-                            ContentHeaders::from_headers(&parts.headers),
-                            body.is_end_stream(),
-                        )
+                        .response(parts.status, &parts.headers, body.is_end_stream())
                         .await;
                 }
                 Ok(Response::from_parts(

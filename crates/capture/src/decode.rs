@@ -1,28 +1,72 @@
 use std::io::{self, Write};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use flate2::write::{MultiGzDecoder, ZlibDecoder};
 use threadline_store::raw::{ContentWriter, RawContentHeaders, RawHeaderValue};
+use threadline_transport::events::ContentHeaders;
 
 type Destination<'a> = Box<dyn ContentWriter + 'a>;
 
-pub(super) fn writer<'a>(
+pub fn writer<'a>(
     method: &str,
     status: Option<u16>,
     headers: &RawContentHeaders,
     output: &'a mut dyn Write,
 ) -> Result<Destination<'a>> {
-    let bodyless =
-        status.is_some_and(|code| method == "HEAD" || matches!(code, 100..=199 | 204 | 304));
-    let mut destination: Destination<'a> = Box::new(output);
-    for field in &headers.content_encoding {
-        let RawHeaderValue::Text(value) = field else {
-            bail!("non-UTF-8 Content-Encoding");
-        };
-        for element in value.split(',') {
-            let token = element.trim_matches([' ', '\t']);
-            let coding = match token.to_ascii_lowercase().as_str() {
-                "" | "identity" => continue,
+    ContentEncoding::from_raw(headers)?.decoder(method, status, Box::new(output))
+}
+
+pub struct ContentEncoding {
+    tokens: Vec<String>,
+}
+
+impl ContentEncoding {
+    pub fn from_headers(headers: &ContentHeaders) -> Result<Self> {
+        Self::parse(
+            headers
+                .content_encoding
+                .iter()
+                .map(|v| std::str::from_utf8(v.as_bytes()).context("non-UTF-8 Content-Encoding")),
+        )
+    }
+
+    pub fn from_raw(headers: &RawContentHeaders) -> Result<Self> {
+        Self::parse(headers.content_encoding.iter().map(|v| match v {
+            RawHeaderValue::Text(text) => Ok(text.as_str()),
+            RawHeaderValue::Octets(_) => bail!("non-UTF-8 Content-Encoding"),
+        }))
+    }
+
+    fn parse<'a>(fields: impl Iterator<Item = Result<&'a str>>) -> Result<Self> {
+        let mut tokens = Vec::new();
+        for field in fields {
+            for element in field?.split(',') {
+                let token = element.trim_matches([' ', '\t']);
+                if !token.is_empty() {
+                    tokens.push(token.to_ascii_lowercase());
+                }
+            }
+        }
+        Ok(Self { tokens })
+    }
+
+    pub fn normalized(&self) -> Option<String> {
+        (!self.tokens.is_empty()).then(|| self.tokens.join(", "))
+    }
+
+    /// Pass no status for uploads. Call finish even after receiving the last
+    /// decoded bytes, since a missing trailer can invalidate the stream.
+    pub fn decoder<'a>(
+        &self,
+        method: &str,
+        status: Option<u16>,
+        mut destination: Destination<'a>,
+    ) -> Result<Destination<'a>> {
+        let bodyless =
+            status.is_some_and(|code| method == "HEAD" || matches!(code, 100..=199 | 204 | 304));
+        for token in &self.tokens {
+            let coding = match token.as_str() {
+                "identity" => continue,
                 "gzip" | "x-gzip" => Coding::Gzip,
                 "deflate" => Coding::Deflate,
                 "br" => Coding::Brotli,
@@ -34,11 +78,11 @@ pub(super) fn writer<'a>(
                 destination = Box::new(coding.decoder(destination)?);
             }
         }
+        if bodyless {
+            return Ok(Box::new(Decoder::Bodyless(destination)));
+        }
+        Ok(destination)
     }
-    if bodyless {
-        return Ok(Box::new(Decoder::Bodyless));
-    }
-    Ok(destination)
 }
 
 enum Coding {
@@ -62,7 +106,7 @@ impl Coding {
 }
 
 enum Decoder<'a> {
-    Bodyless,
+    Bodyless(Destination<'a>),
     Gzip(MultiGzDecoder<Destination<'a>>),
     Deflate(ZlibDecoder<Destination<'a>>),
     Brotli(Box<brotli::DecompressorWriter<Destination<'a>>>),
@@ -75,7 +119,7 @@ impl Write for Decoder<'_> {
             return Ok(0);
         }
         let written = match self {
-            Self::Bodyless => {
+            Self::Bodyless(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "unexpected bytes in a bodyless response",
@@ -97,7 +141,7 @@ impl Write for Decoder<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Bodyless => Ok(()),
+            Self::Bodyless(d) => d.flush(),
             Self::Gzip(d) => d.flush(),
             Self::Deflate(d) => d.flush(),
             Self::Brotli(d) => d.flush(),
@@ -109,7 +153,7 @@ impl Write for Decoder<'_> {
 impl ContentWriter for Decoder<'_> {
     fn finish(self: Box<Self>) -> io::Result<()> {
         let next = match *self {
-            Self::Bodyless => return Ok(()),
+            Self::Bodyless(d) => d,
             Self::Gzip(d) => d.finish()?,
             Self::Deflate(d) => d.finish()?,
             Self::Brotli(d) => d.into_inner().map_err(|_| {

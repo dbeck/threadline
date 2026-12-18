@@ -1,7 +1,10 @@
+pub mod decode;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::{Value, json};
+use threadline_store::conversation::HarnessIdentity;
 use threadline_store::{CaptureStore, EventBlob, EventRecord, raw};
 use threadline_transport::events::{
     BodySummary, ContentHeaders, EventKind, EventReceiver, Failure, TransportEvent,
@@ -29,7 +32,7 @@ fn header(bytes: &[u8]) -> Value {
     }
 }
 
-fn headers(fields: &ContentHeaders) -> Value {
+fn raw_content_headers(fields: &ContentHeaders) -> Value {
     let encodings: Vec<_> = fields
         .content_encoding
         .iter()
@@ -69,12 +72,25 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
     use EventKind::*;
     let (type_name, payload, chunk) = match &event.kind {
         RequestStarted {
+            connection_id,
+            headers,
             method,
             path,
             content_headers,
         } => (
             raw::REQUEST_STARTED,
-            json!({"method": method.as_str(), "path": path, "content_headers": headers(content_headers)}),
+            json!({
+                "method": method.as_str(),
+                "path": path,
+                "content_headers": raw_content_headers(content_headers),
+                "connection_id": connection_id.to_string(),
+                "identity": HarnessIdentity::from_headers(
+                    headers.session_headers.iter().map(|(name, value)| (*name, value.as_str()))
+                ),
+                "user_agent": headers.user_agent,
+                "sdk_fingerprint": headers.sdk_fingerprint,
+                "retry_count": headers.retry_count,
+            }),
             None,
         ),
         RequestChunk { offset, bytes } => (
@@ -84,11 +100,18 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
         ),
         RequestComplete { bytes } => (raw::REQUEST_COMPLETE, json!({"bytes": bytes}), None),
         ResponseStarted {
+            headers,
             status,
             content_headers,
         } => (
             raw::RESPONSE_STARTED,
-            json!({"status": status.as_u16(), "content_headers": headers(content_headers)}),
+            json!({
+                "status": status.as_u16(),
+                "content_headers": raw_content_headers(content_headers),
+                "provider_request_id": headers.provider_request_id,
+                "lb_request_id": headers.lb_request_id,
+                "provider_receive_time": headers.provider_receive_time,
+            }),
             None,
         ),
         ResponseChunk { offset, bytes } => (

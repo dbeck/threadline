@@ -8,6 +8,8 @@ use hyper::{Method, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use uuid::Uuid;
 
+pub use crate::headers::{RequestHeaders, ResponseHeaders};
+
 pub struct TransportEvent {
     pub exchange_id: Uuid,
     pub sequence: u64,
@@ -17,6 +19,8 @@ pub struct TransportEvent {
 
 pub enum EventKind {
     RequestStarted {
+        connection_id: Uuid,
+        headers: RequestHeaders,
         method: Method,
         path: Option<String>,
         content_headers: ContentHeaders,
@@ -29,6 +33,7 @@ pub enum EventKind {
         bytes: u64,
     },
     ResponseStarted {
+        headers: ResponseHeaders,
         status: StatusCode,
         content_headers: ContentHeaders,
     },

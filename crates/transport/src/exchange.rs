@@ -2,15 +2,17 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use hyper::body::{Body, Bytes};
-use hyper::{Request, StatusCode};
+use hyper::{HeaderMap, Request, StatusCode};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use crate::events::{
-    BodySummary, ContentHeaders, EventKind, EventQueue, Failure, TransportEvent, TransportEvents,
+    BodySummary, ContentHeaders, EventKind, EventQueue, Failure, RequestHeaders, ResponseHeaders,
+    TransportEvent, TransportEvents,
 };
 
 pub(crate) struct ConnectionEvents {
+    id: Uuid,
     transport_events: TransportEvents,
     active: Mutex<Vec<Exchange>>,
 }
@@ -18,6 +20,7 @@ pub(crate) struct ConnectionEvents {
 impl ConnectionEvents {
     pub fn new(transport_events: TransportEvents) -> Self {
         Self {
+            id: Uuid::now_v7(),
             transport_events,
             active: Mutex::default(),
         }
@@ -53,6 +56,8 @@ impl ConnectionEvents {
             },
         };
         let started = EventKind::RequestStarted {
+            connection_id: self.id,
+            headers: RequestHeaders::from_headers(request.headers()),
             method: request.method().clone(),
             path: request.uri().path_and_query().map(|p| p.path().to_owned()),
             content_headers: ContentHeaders::from_headers(request.headers()),
@@ -99,7 +104,7 @@ impl Exchange {
         self.state.lock().unwrap().fail(cause, proxy_status);
     }
 
-    pub async fn response(&self, status: StatusCode, content_headers: ContentHeaders, empty: bool) {
+    pub async fn response(&self, status: StatusCode, headers: &HeaderMap, empty: bool) {
         let Ok(credit) = self.queue.ordinary.clone().acquire_owned().await else {
             return;
         };
@@ -109,7 +114,8 @@ impl Exchange {
             state.publish(
                 EventKind::ResponseStarted {
                     status,
-                    content_headers,
+                    headers: ResponseHeaders::from_headers(headers),
+                    content_headers: ContentHeaders::from_headers(headers),
                 },
                 None,
                 credit,

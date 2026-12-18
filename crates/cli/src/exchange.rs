@@ -1,5 +1,3 @@
-mod decode;
-
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -65,7 +63,7 @@ pub(super) fn run(store: &Path, command: ExchangeCommand) -> Result<()> {
                     direction,
                     allow_partial,
                     &mut stdout,
-                    decode::writer,
+                    threadline_capture::decode::writer,
                 )?
             } else {
                 write_raw_exchange_content(

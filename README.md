@@ -49,6 +49,15 @@ body. For one exchange, order rows by `event_id` to recover observation
 order. A recorded prefix without a terminal event has an unknown outcome.
 Ctrl-C drains the writer before exit. A storage failure stops the proxy.
 
+The request start records a connection ID shared by requests on the same
+client socket. It can also include the User-Agent, SDK fingerprint, retry
+count and the first nonempty session identifier from `session_id`,
+`x-client-request-id`, `x-session-affinity` or `x-session-id`, in that order.
+The response start can include provider and load-balancer request IDs and
+the provider receive time. These identifiers can link requests across
+connections. Query strings, cookies and authorization headers are excluded
+from recorded metadata.
+
 ## Inspect raw exchanges
 
 List the 20 newest exchanges in a raw capture. Use `--limit N` to change

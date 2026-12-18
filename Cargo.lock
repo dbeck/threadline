@@ -983,9 +983,12 @@ name = "threadline-capture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "brotli",
+ "flate2",
  "serde_json",
  "threadline-store",
  "threadline-transport",
+ "zstd",
 ]
 
 [[package]]
