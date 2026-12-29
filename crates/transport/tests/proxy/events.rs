@@ -253,6 +253,78 @@ async fn disconnect_with_a_full_queue_leaves_one_terminal_for_the_reader() -> Re
     .await
 }
 
+#[tokio::test]
+async fn listeners_share_admission_and_keep_terminals_when_the_reader_stalls() -> Result<()> {
+    use tokio::time::{Duration, timeout};
+
+    bounded(async {
+        let origin = listener().await?;
+        let events = TransportEvents::default();
+        let mut reader = events.subscribe(1, 1)?;
+        let first = start_with_events(origin.local_addr()?, events.clone()).await?;
+        let second = start_with_events(origin.local_addr()?, events).await?;
+        let first_client =
+            request(first.addr, b"GET /first HTTP/1.1\r\nHost: local\r\n\r\n").await?;
+        let mut peer = BufReader::new(origin.accept().await?.0);
+        assert!(headers(&mut peer).await?.contains("/first"));
+        let mut client =
+            request(second.addr, b"GET /second HTTP/1.1\r\nHost: local\r\n\r\n").await?;
+        drop(first_client);
+        assert_eq!(peer.read(&mut [0]).await?, 0);
+        first.shutdown.send(()).unwrap();
+        first.task.await??;
+
+        // Reading the start releases the ordinary credit. The unread failure
+        // still owns the only terminal credit across both listeners.
+        let start = next(&mut reader).await?;
+        assert!(
+            matches!(start.kind, EventKind::RequestStarted { path: Some(p), .. } if p == "/first")
+        );
+        let complete = next(&mut reader).await?;
+        assert_eq!(complete.exchange_id, start.exchange_id);
+        assert!(matches!(
+            complete.kind,
+            EventKind::RequestComplete { bytes: 0 }
+        ));
+        assert!(
+            timeout(Duration::from_millis(50), origin.accept())
+                .await
+                .is_err()
+        );
+        let terminal = next(&mut reader).await?;
+        assert_eq!(
+            (terminal.exchange_id, terminal.sequence),
+            (start.exchange_id, 2)
+        );
+        assert!(matches!(
+            terminal.kind,
+            EventKind::Failed {
+                cause: Failure::DownstreamCancelled,
+                ..
+            }
+        ));
+
+        let mut peer = BufReader::new(origin.accept().await?.0);
+        assert!(headers(&mut peer).await?.contains("/second"));
+        peer.get_mut()
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await?;
+        let events = exchange_events(&mut reader).await?;
+        assert!(matches!(&events[..], [
+            EventKind::RequestStarted { path: Some(p), .. },
+            EventKind::RequestComplete { .. },
+            EventKind::ResponseStarted { .. },
+            EventKind::Completed { .. },
+        ] if p == "/second"));
+        assert!(headers(&mut client).await?.starts_with("HTTP/1.1 204"));
+        second.shutdown.send(()).unwrap();
+        second.task.await??;
+        assert!(reader.recv().await.is_none());
+        Ok(())
+    })
+    .await
+}
+
 async fn exchange_events(reader: &mut EventReceiver) -> Result<Vec<EventKind>> {
     let first = next(reader).await?;
     assert_eq!(first.sequence, 0);

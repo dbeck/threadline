@@ -36,15 +36,25 @@ pub async fn serve_with_events(
     shutdown: impl Future<Output = ()>,
     transport_events: TransportEvents,
 ) -> Result<()> {
+    prepare_with_events(listener, upstream, shutdown, transport_events)?.await
+}
+
+/// Builds the HTTP client now, including TLS setup. The returned future
+/// starts accepting connections only when polled.
+pub fn prepare_with_events(
+    listener: TcpListener,
+    upstream: Upstream,
+    shutdown: impl Future<Output = ()>,
+    transport_events: TransportEvents,
+) -> Result<impl Future<Output = Result<()>>> {
     let forwarder = Forwarder::new(upstream, Duration::from_secs(10))?;
-    serve_connections(
+    Ok(serve_connections(
         listener,
         forwarder,
         shutdown,
         Duration::from_secs(30),
         Some(transport_events),
-    )
-    .await
+    ))
 }
 
 async fn serve_connections(
