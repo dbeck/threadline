@@ -45,18 +45,11 @@ target/debug/threadline record --store ./conversation \
   --route 'openai=127.0.0.1:8790=http://127.0.0.1:8000'
 ```
 
-In each route, `LISTEN` is the address where Threadline accepts requests
-from your client. `URL` is the address of the model server that receives
-those requests. Set your client's OpenAI base URL to select a route.
-
-| Client base URL | Threadline listens on | Threadline forwards requests to |
-| --- | --- | --- |
-| `http://127.0.0.1:8787/v1` | Port 8787 | Model server on port 11434 |
-| `http://127.0.0.1:8790/v1` | Port 8790 | Model server on port 8000 |
-
-For example, Threadline forwards a request for `/v1/chat/completions`
-on port 8787 to `http://127.0.0.1:11434/v1/chat/completions`. If one
-model server becomes unavailable, the other route continues serving requests.
+Each `--route` tells Threadline to listen at `LISTEN` and forward requests
+received there to `URL`. To select a route, point your client's OpenAI base
+URL at that listener, for example `http://127.0.0.1:8787/v1` for the first
+route above. If one model server becomes unavailable, the other route
+continues serving requests.
 
 Once all listeners are ready, Threadline prints their addresses in
 command-line order. Set the listener port to `0` to let the operating
