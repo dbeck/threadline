@@ -30,6 +30,14 @@ enum Command {
 
 #[derive(Subcommand)]
 enum CaptureCommand {
+    /// Forward requests and record conversations. Requires --store <DIR>.
+    Record {
+        #[arg(long, value_name = "LISTEN=URL:openai")]
+        route: String,
+        /// Retain transport events and original body bytes, including sensitive data.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Inspect recorded HTTP exchanges.
     #[command(subcommand)]
     Exchange(exchange::ExchangeCommand),
@@ -99,6 +107,15 @@ enum TurnCommand {
 
 fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCode> {
     match command {
+        CaptureCommand::Record { route, raw } => {
+            let route = route.strip_suffix(":openai").unwrap_or_else(|| {
+                usage_error(
+                    ErrorKind::ValueValidation,
+                    "record requires --route <LISTEN=URL:openai>",
+                )
+            });
+            proxy::record(parse_route(route), store, raw)?
+        }
         CaptureCommand::Exchange(command) => exchange::run(&store, command)?,
         CaptureCommand::Store(StoreCommand::Verify) => {
             let report = threadline_store::verify(store)?;
@@ -205,12 +222,14 @@ fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> ! {
     Cli::command().error(kind, message).exit()
 }
 
+fn parse_route(value: &str) -> proxy::Route {
+    proxy::Route::parse(value).unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, err))
+}
+
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match (cli.command, cli.store) {
         (Command::Proxy { route }, store) => {
-            let route = proxy::Route::parse(&route)
-                .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, err));
-            proxy::run(route, store)?;
+            proxy::run(parse_route(&route), store)?;
             Ok(ExitCode::SUCCESS)
         }
         (Command::Capture(command), Some(store)) => run_capture(store, command),

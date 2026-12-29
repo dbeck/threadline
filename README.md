@@ -34,6 +34,86 @@ finish. A refused upstream connection returns 502 and a connection attempt
 that exceeds 10 seconds returns 504. If the upstream body fails after headers
 have been sent, the client receives an incomplete response.
 
+## Record an OpenAI conversation
+
+Start a listener and point your Chat Completions client at
+`http://127.0.0.1:8787`. The destination below is a local model server.
+
+```sh
+target/debug/threadline record --store ./conversation \
+  --route '127.0.0.1:8787=http://localhost:11434:openai'
+```
+
+`record` takes one route. Append the required `:openai` suffix after the
+destination URL, including any base path. For example, a destination of
+`http://localhost:11434/api` becomes `http://localhost:11434/api:openai`.
+The recorder removes the suffix before forwarding.
+
+Use an empty or missing directory for the first run. Reuse it to continue
+recording after a restart. Only one writer can open a store at a time.
+Keep a separate directory for raw captures made with `proxy --store`.
+
+After sending a chat request, read the latest work turn in another terminal.
+The same commands work after the recorder stops.
+
+```sh
+target/debug/threadline --store ./conversation turn list --kind work --limit 1
+```
+
+Copy the first field into `turn_id`. The steps include the user's message,
+the answer and any tool calls and results. The context lists earlier steps
+recalled at the start of the turn. The sections include the system prompt
+and tool definitions when supplied.
+
+```sh
+turn_id=00000000-0834-702f-a1a9-5b801bd3dd06
+target/debug/threadline --store ./conversation turn steps --turn-id "$turn_id"
+target/debug/threadline --store ./conversation turn context --turn-id "$turn_id"
+target/debug/threadline --store ./conversation turn sections --turn-id "$turn_id"
+```
+
+Pass a step's third field to `step content` or a section's third field to
+`section content`. Quote the reference with single quotes to preserve the
+dollar sign.
+
+By default, `record` stores parsed conversations and exchange metadata.
+Prompts, reasoning, tool arguments and results can contain sensitive data.
+Add `--raw` to also retain transport events and the original bytes of both
+bodies for every exchange, including compressed content and any credentials
+in the body. An interrupted transfer may leave only a prefix. Use the
+[exchange commands](#inspect-raw-exchanges) with `--store ./conversation`
+to inspect exchanges recorded with `--raw`.
+
+### Other requests and capture issues
+
+The recorder parses Chat Completions POSTs and accepts custom JSON endpoints
+with a top-level `messages` field. Model discovery, embeddings, file uploads
+and token counting leave metadata only unless raw capture is enabled.
+The recorder keeps the connection ID, method, path without query, session
+identity, User-Agent, SDK fingerprint and retry count. It also records
+upload completeness, status, streaming flag, response content encoding,
+provider and load-balancer request IDs, provider receive time, byte counts,
+duration and any failure cause. Cookies and authorization headers are excluded.
+
+Read `parsed_change.inputs_json` in `change_seq` order in
+`./conversation/store.db` for exchange metadata. The `capture_issue` table
+records parsing, attribution and recovery issues. Both tables identify the
+exchange by `exchange_id`. Malformed chat bodies can leave an `unparsed` issue while
+forwarding continues. A writer failure stops the listener.
+
+### Shutdown and recovery
+
+Ctrl-C stops new connections, gives active exchanges 30 seconds to finish,
+then drains the writer and saves a checkpoint. A missed deadline or a
+failed checkpoint results in a nonzero exit.
+
+After a hard stop, reopening the store restores committed changes. Buffered
+prose and draft tool arguments are lost. A committed tool call survives
+and can receive a result on a later connection. An unfinished exchange gets
+one `interrupted` issue. If the response outcome was already committed, it
+stands even if the HTTP connection had yet to close. Recovery leaves raw
+chunks as recorded and never reparses them.
+
 ## Record raw exchanges
 
 Use a new directory for the first capture. The same directory can be reopened

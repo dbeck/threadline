@@ -1,0 +1,173 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command as AsyncCommand};
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_threadline");
+
+pub struct Proxy {
+    pub child: Child,
+    pub addr: SocketAddr,
+}
+
+impl Proxy {
+    pub async fn start(root: &Path, url: &str, store_first: bool) -> Result<Self> {
+        let route = format!("127.0.0.1:0={url}");
+        let mut cmd = AsyncCommand::new(BIN);
+        if store_first {
+            cmd.arg("--store").arg(root);
+        }
+        cmd.args(["proxy", "--route", &route]);
+        if !store_first {
+            cmd.arg("--store").arg(root);
+        }
+        Self::launch(&mut cmd).await
+    }
+
+    pub async fn launch(cmd: &mut AsyncCommand) -> Result<Self> {
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut log = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        log.read_line(&mut line).await?;
+        let addr = line
+            .trim()
+            .strip_prefix("Listening on ")
+            .with_context(|| line.clone())?
+            .parse()?;
+        child.stderr = Some(log.into_inner());
+        Ok(Self { child, addr })
+    }
+
+    pub async fn request(&self, wire: &[u8]) -> Result<BufReader<TcpStream>> {
+        let mut socket = TcpStream::connect(self.addr).await?;
+        socket.write_all(wire).await?;
+        Ok(BufReader::new(socket))
+    }
+
+    pub fn interrupt(&self) -> Result<()> {
+        ensure!(
+            Command::new("kill")
+                .args([
+                    "-INT",
+                    &self.child.id().context("proxy exited")?.to_string()
+                ])
+                .status()?
+                .success(),
+            "signal failed"
+        );
+        Ok(())
+    }
+
+    pub async fn stop(self) -> Result<()> {
+        self.interrupt()?;
+        let output = self.child.wait_with_output().await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+}
+
+pub async fn headers(peer: &mut BufReader<TcpStream>) -> Result<String> {
+    let mut result = String::new();
+    loop {
+        let mut line = String::new();
+        ensure!(peer.read_line(&mut line).await? > 0, "incomplete headers");
+        if line == "\r\n" {
+            return Ok(result);
+        }
+        result.push_str(&line);
+    }
+}
+
+pub async fn read_chunk(peer: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
+    let mut line = String::new();
+    peer.read_line(&mut line).await?;
+    let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)?;
+    if size == 0 {
+        headers(peer).await?;
+        return Ok(Vec::new());
+    }
+    let mut bytes = vec![0; size];
+    peer.read_exact(&mut bytes).await?;
+    let mut end = [0; 2];
+    peer.read_exact(&mut end).await?;
+    ensure!(&end == b"\r\n", "missing chunk delimiter");
+    Ok(bytes)
+}
+
+pub async fn peer(origin: &TcpListener) -> Result<BufReader<TcpStream>> {
+    let mut peer = BufReader::new(origin.accept().await?.0);
+    headers(&mut peer).await?;
+    Ok(peer)
+}
+
+pub fn db(root: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        root.join("store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+pub fn exchange(root: &Path, command: &str) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--store").arg(root).args(["exchange", command]);
+    cmd
+}
+
+pub fn listed(root: &Path, path: &str) -> Result<Vec<String>> {
+    let output = exchange(root, "list").output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    String::from_utf8(output.stdout)?
+        .lines()
+        .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
+        .find(|fields| fields[3] == path)
+        .with_context(|| format!("no exchange for {path}"))
+}
+
+pub fn check_content(
+    root: &Path,
+    id: &str,
+    direction: &str,
+    expected: &[u8],
+    complete: bool,
+    flags: &[&str],
+) -> Result<()> {
+    let mut cmd = exchange(root, "content");
+    cmd.args(flags);
+    cmd.args(["--exchange-id", id, "--direction", direction]);
+    let output = cmd.output()?;
+    if complete {
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected);
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains(direction));
+        let partial = cmd.arg("--allow-partial").output()?;
+        assert!(partial.status.success(), "{partial:?}");
+        assert_eq!(partial.stdout, expected);
+        assert_eq!(
+            String::from_utf8(partial.stderr)?,
+            format!("exchange {id} {direction} body is incomplete; returning observed prefix\n")
+        );
+    }
+    Ok(())
+}

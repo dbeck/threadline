@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use serde_json::{Value, json};
 use threadline_store::conversation::HarnessIdentity;
-use threadline_store::{CaptureStore, EventBlob, EventRecord, raw};
+use threadline_store::{CaptureStore, ConversationStore, EventBlob, EventRecord, raw};
 use threadline_transport::events::{
     BodySummary, ContentHeaders, EventKind, EventReceiver, Failure, RequestHeaders, TransportEvent,
 };
@@ -18,6 +18,21 @@ pub fn record(receiver: &mut EventReceiver, store: &mut CaptureStore) -> Result<
         store.append(event_record(&event)?)?;
     }
     Ok(())
+}
+
+pub fn record_conversations(
+    receiver: &mut EventReceiver,
+    mut store: ConversationStore,
+    retain_raw: bool,
+) -> Result<()> {
+    let mut capture = OpenAiCapture::new(&mut store);
+    if retain_raw {
+        capture = capture.with_raw();
+    }
+    while let Some(event) = receiver.blocking_recv() {
+        capture.apply(&event)?;
+    }
+    store.close()
 }
 
 fn micros(time: SystemTime) -> Result<i64> {
