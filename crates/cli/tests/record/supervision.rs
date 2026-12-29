@@ -43,7 +43,6 @@ async fn usage_errors_leave_the_store_and_listener_untouched() -> Result<()> {
             "openai=127.0.0.1:0=http://localhost:bad",
         ],
         vec!["record", "--route", &route, "--protocol", "openai"],
-        vec!["record", "--route", &route, "--route", &route],
     ] {
         assert_error(cli(&root, &options), 2, "error:");
         assert!(!root.exists());
@@ -60,6 +59,9 @@ async fn a_ready_listener_accepts_immediate_ctrl_c_in_all_modes() -> Result<()> 
         let origin = TcpListener::bind("127.0.0.1:0").await?;
         record(&root, &origin, false).await?.stop().await?;
         assert!(root.join("store.db").is_file());
+        let proxy = record_routes(&root, &[&origin, &origin], false).await?;
+        assert_ne!(proxy.addresses[0], proxy.addresses[1]);
+        proxy.stop().await?;
         let route = "127.0.0.1:0=http://localhost:1";
         let mut cmd = Command::new(BIN);
         cmd.arg("--store").arg(&root).args([
@@ -116,8 +118,10 @@ async fn store_validation_precedes_binding() -> Result<()> {
 
 async fn begin_drain(proxy: &Proxy) -> Result<()> {
     proxy.interrupt()?;
-    while TcpStream::connect(proxy.addr).await.is_ok() {
-        sleep(Duration::from_millis(5)).await;
+    for &address in &proxy.addresses {
+        while TcpStream::connect(address).await.is_ok() {
+            sleep(Duration::from_millis(5)).await;
+        }
     }
     Ok(())
 }
@@ -129,7 +133,7 @@ async fn ctrl_c_waits_for_the_active_response_and_checkpoints_it() -> Result<()>
         let root = dir.path();
         let origin = TcpListener::bind("127.0.0.1:0").await?;
         let proxy = record(root, &origin, false).await?;
-        let sockets = request(&proxy, &origin, "POST", CHAT, "application/json", PROMPT).await?;
+        let sockets = chat_request(proxy.addresses[0], &origin, CHAT, PROMPT).await?;
         begin_drain(&proxy).await?;
         reply(sockets, ANSWER).await?;
         let output = proxy.child.wait_with_output().await?;
@@ -144,21 +148,29 @@ async fn ctrl_c_waits_for_the_active_response_and_checkpoints_it() -> Result<()>
     .await?
 }
 
-async fn append_failure(table: &str, draining: bool) -> Result<()> {
+async fn assert_closed(addresses: &[SocketAddr]) {
+    for &address in addresses {
+        assert_eq!(
+            TcpStream::connect(address).await.unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
+}
+
+async fn append_failure(table: &str, draining: bool, listeners: usize) -> Result<()> {
     let dir = tempdir()?;
     let root = dir.path();
     let origin = TcpListener::bind("127.0.0.1:0").await?;
     let raw = table == "event";
-    let proxy = record(root, &origin, raw).await?;
+    let proxy = record_routes(root, &vec![&origin; listeners], raw).await?;
     let (_client, mut upstream) =
-        request(&proxy, &origin, "POST", CHAT, "application/json", PROMPT).await?;
+        chat_request(proxy.addresses[listeners - 1], &origin, CHAT, PROMPT).await?;
     wait_for(root, "request_complete", 1).await?;
     let db = Connection::open(root.join("store.db"))?;
     db.execute_batch(&format!(
         "CREATE TRIGGER reject_write BEFORE INSERT ON {table}
          BEGIN SELECT RAISE(ABORT, 'rejected {table}'); END;"
     ))?;
-    let addr = proxy.addr;
     if draining {
         begin_drain(&proxy).await?;
     }
@@ -167,10 +179,7 @@ async fn append_failure(table: &str, draining: bool) -> Result<()> {
         .await?;
     let output = proxy.child.wait_with_output().await?;
     assert_error(output, 1, &format!("rejected {table}"));
-    assert_eq!(
-        TcpStream::connect(addr).await.unwrap_err().kind(),
-        ErrorKind::ConnectionRefused
-    );
+    assert_closed(&proxy.addresses).await;
     assert_eq!(count(&db, "parsed_change")?, 2);
     assert_eq!(count(&db, "event WHERE type='raw_response_started'")?, 0);
     db.execute_batch("DROP TRIGGER reject_write")?;
@@ -186,10 +195,16 @@ async fn append_failure(table: &str, draining: bool) -> Result<()> {
 }
 
 #[tokio::test]
-async fn failed_writes_stop_the_listener_while_serving_and_draining() -> Result<()> {
+async fn failed_writes_stop_all_listeners_while_serving_and_draining() -> Result<()> {
     for table in ["parsed_change", "event"] {
         for draining in [false, true] {
-            timeout(Duration::from_secs(8), append_failure(table, draining)).await??;
+            for listeners in [1, 2] {
+                timeout(
+                    Duration::from_secs(8),
+                    append_failure(table, draining, listeners),
+                )
+                .await??;
+            }
         }
     }
     Ok(())
@@ -201,7 +216,7 @@ async fn failed_final_checkpoint_leaves_committed_changes_for_replay() -> Result
         let dir = tempdir()?;
         let root = dir.path();
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = record(root, &origin, false).await?;
+        let proxy = record_routes(root, &[&origin, &origin], false).await?;
         chat(&proxy, &origin, PROMPT, ANSWER).await?;
         wait_for(root, "exchange_finished", 1).await?;
         let db = Connection::open(root.join("store.db"))?;
@@ -216,6 +231,7 @@ async fn failed_final_checkpoint_leaves_committed_changes_for_replay() -> Result
             1,
             "rejected checkpoint",
         );
+        assert_closed(&proxy.addresses).await;
         let position = || {
             db.query_row("SELECT last_change_seq FROM checkpoint", [], |r| {
                 r.get::<_, i64>(0)
@@ -230,6 +246,49 @@ async fn failed_final_checkpoint_leaves_committed_changes_for_replay() -> Result
         resumed.stop().await?;
         assert_eq!(position()?, head);
         anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn ctrl_c_closes_both_listeners_before_either_response_finishes() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let first = TcpListener::bind("127.0.0.1:0").await?;
+        let second = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = record_routes(root, &[&first, &second], false).await?;
+        let mut responses = Vec::new();
+        for (address, origin) in proxy.addresses.iter().zip([&first, &second]) {
+            let (mut client, mut upstream) = chat_request(*address, origin, CHAT, PROMPT).await?;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                ANSWER.len()
+            );
+            upstream.write_all(head.as_bytes()).await?;
+            upstream.write_all(&ANSWER[..1]).await?;
+            assert!(headers(&mut client).await?.starts_with("HTTP/1.1 200"));
+            assert_eq!(client.read_u8().await?, ANSWER[0]);
+            responses.push((client, upstream));
+        }
+        begin_drain(&proxy).await?;
+        for (mut client, mut upstream) in responses {
+            upstream.write_all(&ANSWER[1..]).await?;
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).await?;
+            assert_eq!(tail, ANSWER[1..]);
+        }
+        let output = proxy.child.wait_with_output().await?;
+        assert!(output.status.success(), "{output:?}");
+        let db = db(root)?;
+        let finished: i64 = db.query_row(
+            "SELECT count(DISTINCT exchange_id) FROM parsed_change, json_each(inputs_json) input
+             WHERE input.value ->> 'kind'='exchange_finished'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(finished, 2);
+        threadline_store::ConversationStore::open(root)?.close()
     })
     .await?
 }

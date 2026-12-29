@@ -36,19 +36,42 @@ have been sent, the client receives an incomplete response.
 
 ## Record OpenAI-compatible conversations
 
-Start a listener and point your Chat Completions client at
-`http://127.0.0.1:8787`. The destination below is a local model server.
+Give `record` one `--route PROTOCOL=LISTEN=URL` per model server. For example,
+to record two local OpenAI-compatible servers in the same store, run
 
 ```sh
 target/debug/threadline record --store ./conversation \
-  --route 'openai=127.0.0.1:8787=http://localhost:11434'
+  --route 'openai=127.0.0.1:8787=http://127.0.0.1:11434' \
+  --route 'openai=127.0.0.1:8790=http://127.0.0.1:8000'
 ```
 
-`record` takes one route in the form `PROTOCOL=LISTEN=URL`. The only supported
-protocol is `openai`. The listener can serve multiple conversations.
-Everything after the second `=` belongs to the destination URL, so a base
-path such as `/model=x:openai` is forwarded intact. Both `proxy` and
-`proxy --store` take `LISTEN=URL`.
+In each route, `LISTEN` is the address where Threadline accepts requests
+from your client. `URL` is the address of the model server that receives
+those requests. Set your client's OpenAI base URL to select a route.
+
+| Client base URL | Threadline listens on | Threadline forwards requests to |
+| --- | --- | --- |
+| `http://127.0.0.1:8787/v1` | Port 8787 | Model server on port 11434 |
+| `http://127.0.0.1:8790/v1` | Port 8790 | Model server on port 8000 |
+
+For example, Threadline forwards a request for `/v1/chat/completions`
+on port 8787 to `http://127.0.0.1:11434/v1/chat/completions`. If one
+model server becomes unavailable, the other route continues serving requests.
+
+Once all listeners are ready, Threadline prints their addresses in
+command-line order. Set the listener port to `0` to let the operating
+system choose an available port.
+
+Each listener can serve multiple conversations. A conversation can continue
+on another listener, including between a tool call and its result. Clients
+that share a session identifier can end up in the same conversation. Use
+separate stores to isolate them. The store does not identify which server
+handled a request.
+
+The only supported protocol is `openai`. Everything after the second `=`
+belongs to the destination URL, so a base path such as `/model=x:openai`
+is forwarded intact. Both `proxy` and `proxy --store` take exactly one
+`--route LISTEN=URL`.
 
 Use an empty or missing directory for the first run. Reuse it to continue
 recording after a restart. Only one writer can open a store at a time.
@@ -79,9 +102,10 @@ dollar sign.
 
 By default, `record` stores parsed conversations and exchange metadata.
 Prompts, reasoning, tool arguments and results can contain sensitive data.
-Add `--raw` to also retain transport events and the original bytes of both
-bodies for every exchange, including compressed content and any credentials
-in the body. An interrupted transfer may leave only a prefix. Use the
+Add `--raw` once to retain transport events and the original bytes of both
+bodies on **every route**, including compressed content and any credentials
+in the body. Restarting without `--raw` leaves earlier raw data intact.
+An interrupted transfer may leave only a prefix. Use the
 [exchange commands](#inspect-raw-exchanges) with `--store ./conversation`
 to inspect exchanges recorded with `--raw`.
 
@@ -100,13 +124,14 @@ Read `parsed_change.inputs_json` in `change_seq` order in
 `./conversation/store.db` for exchange metadata. The `capture_issue` table
 records parsing, attribution and recovery issues. Both tables identify the
 exchange by `exchange_id`. Malformed chat bodies can leave an `unparsed` issue while
-forwarding continues. A writer failure stops the listener.
+forwarding continues. A writer failure stops all listeners.
 
 ### Shutdown and recovery
 
-Ctrl-C stops new connections, gives active exchanges 30 seconds to finish,
-then drains the writer and saves a checkpoint. A missed deadline or a
-failed checkpoint results in a nonzero exit.
+Ctrl-C stops new connections on every listener, gives active exchanges
+30 seconds to finish in parallel, then drains the writer and saves a
+checkpoint. A missed deadline or a failed checkpoint results in a nonzero
+exit.
 
 After a hard stop, reopening the store restores committed changes. Buffered
 prose and draft tool arguments are lost. A committed tool call survives

@@ -31,11 +31,17 @@ enum Command {
 #[derive(Subcommand)]
 enum CaptureCommand {
     /// Forward requests and record conversations. Requires --store <DIR>.
+    #[command(after_help = r"Example with two model servers
+
+  threadline record --store ./conversation \
+    --route openai=127.0.0.1:8787=http://127.0.0.1:11434 \
+    --route openai=127.0.0.1:8790=http://127.0.0.1:8000")]
     Record {
-        /// Use openai for the protocol, for example openai=127.0.0.1:8787=http://localhost:11434.
-        #[arg(long, value_name = "PROTOCOL=LISTEN=URL")]
-        route: String,
-        /// Retain transport events and original body bytes, including sensitive data.
+        /// Use openai for the protocol. Repeat --route to record several listeners in one store.
+        #[arg(long = "route", required = true, value_name = "PROTOCOL=LISTEN=URL")]
+        routes: Vec<String>,
+        /// Retain transport events and original body bytes on every route.
+        /// Stored conversations can contain sensitive data even without --raw.
         #[arg(long)]
         raw: bool,
     },
@@ -108,14 +114,10 @@ enum TurnCommand {
 
 fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCode> {
     match command {
-        CaptureCommand::Record { route, raw } => {
-            let Some(("openai", route)) = route.split_once('=') else {
-                usage_error(
-                    ErrorKind::ValueValidation,
-                    "record requires --route <PROTOCOL=LISTEN=URL> with protocol openai",
-                )
-            };
-            proxy::record(parse_route(route), store, raw)?
+        CaptureCommand::Record { routes, raw } => {
+            let routes = proxy::recording_routes(&routes)
+                .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, format!("{err:#}")));
+            proxy::record(routes, store, raw)?
         }
         CaptureCommand::Exchange(command) => exchange::run(&store, command)?,
         CaptureCommand::Store(StoreCommand::Verify) => {

@@ -12,7 +12,7 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_threadline");
 
 pub struct Proxy {
     pub child: Child,
-    pub addr: SocketAddr,
+    pub addresses: Vec<SocketAddr>,
 }
 
 impl Proxy {
@@ -30,27 +30,40 @@ impl Proxy {
     }
 
     pub async fn launch(cmd: &mut AsyncCommand) -> Result<Self> {
+        Self::launch_routes(cmd, 1).await
+    }
+
+    pub async fn launch_routes(cmd: &mut AsyncCommand, routes: usize) -> Result<Self> {
         let mut child = cmd
             .kill_on_drop(true)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
         let mut log = BufReader::new(child.stderr.take().unwrap());
-        let mut line = String::new();
-        log.read_line(&mut line).await?;
-        let addr = line
-            .trim()
-            .strip_prefix("Listening on ")
-            .with_context(|| line.clone())?
-            .parse()?;
+        let mut addresses = Vec::with_capacity(routes);
+        for _ in 0..routes {
+            let mut line = String::new();
+            ensure!(
+                log.read_line(&mut line).await? > 0,
+                "missing listener address"
+            );
+            addresses.push(
+                line.trim()
+                    .strip_prefix("Listening on ")
+                    .with_context(|| line.clone())?
+                    .parse()?,
+            );
+        }
+        ensure!(
+            log.buffer().is_empty(),
+            "unexpected output after listener addresses"
+        );
         child.stderr = Some(log.into_inner());
-        Ok(Self { child, addr })
+        Ok(Self { child, addresses })
     }
 
     pub async fn request(&self, wire: &[u8]) -> Result<BufReader<TcpStream>> {
-        let mut socket = TcpStream::connect(self.addr).await?;
-        socket.write_all(wire).await?;
-        Ok(BufReader::new(socket))
+        request_at(self.addresses[0], wire).await
     }
 
     pub fn interrupt(&self) -> Result<()> {
@@ -71,12 +84,18 @@ impl Proxy {
         self.interrupt()?;
         let output = self.child.wait_with_output().await?;
         ensure!(
-            output.status.success(),
+            output.status.success() && output.stderr.is_empty(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(())
     }
+}
+
+pub async fn request_at(address: SocketAddr, wire: &[u8]) -> Result<BufReader<TcpStream>> {
+    let mut socket = TcpStream::connect(address).await?;
+    socket.write_all(wire).await?;
+    Ok(BufReader::new(socket))
 }
 
 pub async fn headers(peer: &mut BufReader<TcpStream>) -> Result<String> {

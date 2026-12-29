@@ -355,7 +355,7 @@ async fn a_failed_append_stops_the_listener_even_during_drain() -> Result<()> {
                 proxy.interrupt()?;
             }
             db.execute_batch("COMMIT")?;
-            let addr = proxy.addr;
+            let addr = proxy.addresses[0];
             let output = proxy.child.wait_with_output().await?;
             assert_eq!(output.status.code(), Some(1));
             let diagnostic = String::from_utf8(output.stderr)?;

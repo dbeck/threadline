@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -37,6 +38,26 @@ impl Route {
     }
 }
 
+pub(super) fn recording_routes(specs: &[String]) -> Result<Vec<Route>> {
+    let mut routes = Vec::with_capacity(specs.len());
+    let mut listeners = HashSet::new();
+    for (index, spec) in specs.iter().enumerate() {
+        let position = index + 1;
+        let Some(("openai", value)) = spec.split_once('=') else {
+            anyhow::bail!("route {position}: expected PROTOCOL=LISTEN=URL with protocol openai");
+        };
+        let route = Route::parse(value).with_context(|| format!("route {position}"))?;
+        let listener = &route.listen;
+        let port = listener.port_u16().expect("validated listener port");
+        ensure!(
+            port == 0 || listeners.insert((listener.host().to_ascii_lowercase(), port)),
+            "route {position}: duplicate listener {listener}"
+        );
+        routes.push(route);
+    }
+    Ok(routes)
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub(super) async fn run(route: Route, root: Option<PathBuf>) -> Result<()> {
     let Some(root) = root else {
@@ -52,9 +73,9 @@ pub(super) async fn run(route: Route, root: Option<PathBuf>) -> Result<()> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub(super) async fn record(route: Route, root: PathBuf, retain_raw: bool) -> Result<()> {
+pub(super) async fn record(routes: Vec<Route>, root: PathBuf, retain_raw: bool) -> Result<()> {
     capture(
-        vec![route],
+        routes,
         tokio::signal::ctrl_c(),
         move || ConversationStore::open(root),
         move |receiver, store| {

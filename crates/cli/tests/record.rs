@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,12 +19,14 @@ mod encoding;
 mod proxy;
 #[path = "common/record.rs"]
 mod recorder;
+#[path = "record/routes.rs"]
+mod routes;
 #[path = "record/supervision.rs"]
 mod supervision;
 
 use common::{assert_error, cli, stdout};
 use proxy::*;
-use recorder::{count, record};
+use recorder::{count, record, record_routes};
 
 const CHAT: &str = "/v1/chat/completions";
 const PROMPT: &[u8] =
@@ -47,14 +50,13 @@ async fn wait_for(root: &Path, kind: &str, expected: i64) -> Result<()> {
     }
 }
 
-async fn request(
-    proxy: &Proxy,
-    origin: &TcpListener,
+async fn send_request(
+    address: SocketAddr,
     method: &str,
     path: &str,
     media: &str,
     body: &[u8],
-) -> Result<(BufReader<TcpStream>, TcpStream)> {
+) -> Result<BufReader<TcpStream>> {
     let mut wire = format!(
         "{method} {path} HTTP/1.1\r\nHost: local\r\nContent-Type: {media}\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -62,7 +64,18 @@ async fn request(
     )
     .into_bytes();
     wire.extend(body);
-    let client = proxy.request(&wire).await?;
+    request_at(address, &wire).await
+}
+
+async fn request(
+    address: SocketAddr,
+    origin: &TcpListener,
+    method: &str,
+    path: &str,
+    media: &str,
+    body: &[u8],
+) -> Result<(BufReader<TcpStream>, TcpStream)> {
+    let client = send_request(address, method, path, media, body).await?;
     let mut upstream = BufReader::new(origin.accept().await?.0);
     let head = headers(&mut upstream).await?;
     assert!(
@@ -92,8 +105,17 @@ async fn reply(
     Ok(())
 }
 
+async fn chat_request(
+    address: SocketAddr,
+    origin: &TcpListener,
+    path: &str,
+    body: &[u8],
+) -> Result<(BufReader<TcpStream>, TcpStream)> {
+    request(address, origin, "POST", path, "application/json", body).await
+}
+
 async fn chat(proxy: &Proxy, origin: &TcpListener, body: &[u8], answer: &[u8]) -> Result<()> {
-    let sockets = request(proxy, origin, "POST", CHAT, "application/json", body).await?;
+    let sockets = chat_request(proxy.addresses[0], origin, CHAT, body).await?;
     reply(sockets, answer).await
 }
 
@@ -147,8 +169,7 @@ async fn stream_call(proxy: &Proxy, origin: &TcpListener, body: &[u8]) -> Result
         r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
         "[DONE]",
     ];
-    let (mut client, mut upstream) =
-        request(proxy, origin, "POST", CHAT, "application/json", body).await?;
+    let (mut client, mut upstream) = chat_request(proxy.addresses[0], origin, CHAT, body).await?;
     upstream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
     assert!(headers(&mut client).await?.starts_with("HTTP/1.1 200"));
     let mut stream = Vec::new();
@@ -263,31 +284,41 @@ async fn malformed_bodies_leave_issues_and_recording_continues() -> Result<()> {
 }
 
 #[tokio::test]
-async fn record_preserves_equals_signs_and_protocol_names_in_the_destination_path() -> Result<()> {
-    timeout(Duration::from_secs(5), async {
+async fn recording_and_raw_proxy_preserve_literal_destination_paths() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
         let dir = tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        for path in ["/model=x:openai", "/a=b/c=d:raw"] {
-            let route = format!("openai=127.0.0.1:0=http://{}{path}", origin.local_addr()?);
-            let mut cmd = Command::new(BIN);
-            cmd.arg("record")
-                .arg("--store")
-                .arg(dir.path())
-                .args(["--route", &route]);
-            let proxy = Proxy::launch(&mut cmd).await?;
-            let client = proxy
-                .request(b"GET /models?q=1 HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
-                .await?;
-            let mut upstream = BufReader::new(origin.accept().await?.0);
-            let head = headers(&mut upstream).await?;
-            assert!(
-                head.starts_with(&format!("GET {path}/models?q=1 HTTP/1.1\r\n")),
-                "{head}"
-            );
-            reply((client, upstream.into_inner()), b"[]").await?;
-            proxy.stop().await?;
+        let base = format!("http://{}", origin.local_addr()?);
+        let paths = ["/model=x:openai", "/a=b/c=d:raw"];
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--store")
+            .arg(dir.path().join("conversation"))
+            .arg("record");
+        for path in paths {
+            cmd.arg("--route")
+                .arg(format!("openai=127.0.0.1:0={base}{path}"));
         }
-        anyhow::Ok(())
+        let recorder = Proxy::launch_routes(&mut cmd, paths.len()).await?;
+        for (address, path) in recorder.addresses.iter().zip(paths) {
+            let raw =
+                Proxy::start(&dir.path().join("raw"), &format!("{base}{path}"), false).await?;
+            for listener in [*address, raw.addresses[0]] {
+                let client = request_at(
+                    listener,
+                    b"GET /models?q=1 HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+                let mut upstream = BufReader::new(origin.accept().await?.0);
+                let head = headers(&mut upstream).await?;
+                assert!(
+                    head.starts_with(&format!("GET {path}/models?q=1 HTTP/1.1\r\n")),
+                    "{head}"
+                );
+                reply((client, upstream.into_inner()), b"[]").await?;
+            }
+            raw.stop().await?;
+        }
+        recorder.stop().await
     })
     .await?
 }
@@ -324,7 +355,7 @@ async fn non_chat_requests_keep_metadata_and_forward_both_bodies() -> Result<()>
             let response = b"opaque response";
             for (method, path, media, body) in cases {
                 reply(
-                    request(&proxy, &origin, method, path, media, body).await?,
+                    request(proxy.addresses[0], &origin, method, path, media, body).await?,
                     response,
                 )
                 .await?;
