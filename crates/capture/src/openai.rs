@@ -12,14 +12,14 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use serde_json::{Map, Value};
-use threadline_store::conversation::{ModelEvent, ParsedCapture, ParsedEvent};
+use threadline_store::conversation::{HarnessIdentity, ModelEvent, ParsedCapture, ParsedEvent};
 use threadline_store::{CaptureIssue, ContentWriter, ConversationStore, IssueKind};
 use threadline_transport::events::{ContentHeaders, EventKind, TransportEvent};
 use uuid::Uuid;
 
 use crate::decode::ContentEncoding;
 use crate::{cause_name, event_record, identity, micros};
-use response::Response;
+use response::{Response, ResponseHead};
 
 /// Feed events in receiver order, including the terminal event for every exchange.
 /// After a store error, discard the capture and reopen the writer.
@@ -57,37 +57,36 @@ impl<'a> OpenAiCapture<'a> {
             content_headers,
         } = &event.kind
         {
-            let path = path.as_deref().map(|p| p.split('?').next().unwrap_or(p));
-            if path.is_some_and(|p| p.ends_with("/messages/count_tokens")) {
-                return self.store.apply(capture, raw);
-            }
+            let path = path.as_deref().map(crate::without_query);
+            let identity = identity(headers);
+            let kind = RequestKind::classify(method.as_str(), path, content_headers);
             capture.inputs.push(ParsedEvent::ExchangeStarted {
                 ts_us,
                 connection_id: Some(connection_id.to_string()),
                 method: method.to_string(),
                 path: path.map(str::to_owned),
                 protocol: "openai".into(),
-                identity: identity(headers),
+                identity: identity.clone(),
                 user_agent: headers.user_agent.clone(),
                 sdk_fingerprint: headers.sdk_fingerprint.clone(),
                 retry_count: headers.retry_count,
                 anthropic_version: None,
                 anthropic_beta: vec![],
             });
-            let upload = Upload::start(method.as_str(), content_headers).unwrap_or_else(|_| {
-                unparsed(
-                    &mut capture,
-                    ts_us,
-                    "request",
-                    "unsupported request encoding",
-                );
-                Upload::Unparsed
-            });
+            let upload = if matches!(kind, RequestKind::Metadata) {
+                Upload::Skipped
+            } else {
+                Upload::start(method.as_str(), content_headers).unwrap_or_else(|_| {
+                    kind.upload_error(&mut capture, ts_us, "unsupported request encoding")
+                })
+            };
             self.exchanges.insert(
                 id,
                 Exchange {
                     started_us: ts_us,
                     method: method.to_string(),
+                    identity,
+                    kind,
                     upload: Some(upload),
                     response: None,
                 },
@@ -105,14 +104,122 @@ impl<'a> OpenAiCapture<'a> {
     }
 }
 
+enum RequestKind {
+    Metadata,
+    Chat,
+    Pending(Option<EarlyResponse>),
+}
+
+struct EarlyResponse {
+    head: ResponseHead,
+    chunks: Vec<(i64, Vec<u8>)>,
+}
+
+impl RequestKind {
+    fn classify(method: &str, path: Option<&str>, headers: &ContentHeaders) -> Self {
+        let path = path.unwrap_or_default();
+        if method != "POST" || path.ends_with("/messages/count_tokens") {
+            return Self::Metadata;
+        }
+        if path.ends_with("/chat/completions") {
+            return Self::Chat;
+        }
+        if let Some(value) = &headers.content_type {
+            let media = value
+                .to_str()
+                .unwrap_or_default()
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if media != "application/json" && !media.ends_with("+json") {
+                return Self::Metadata;
+            }
+        }
+        Self::Pending(None)
+    }
+
+    fn upload_error(
+        &self,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        detail: &'static str,
+    ) -> Upload {
+        if matches!(self, Self::Pending(_)) {
+            Upload::Failed(detail)
+        } else {
+            unparsed(capture, ts_us, "request", detail);
+            Upload::Skipped
+        }
+    }
+}
+
 struct Exchange {
     started_us: i64,
     method: String,
+    identity: Option<HarnessIdentity>,
+    kind: RequestKind,
     upload: Option<Upload>,
     response: Option<Response>,
 }
 
 impl Exchange {
+    fn complete_upload(
+        &mut self,
+        event: &TransportEvent,
+        ts_us: i64,
+        body_bytes: i64,
+        capture: &mut ParsedCapture,
+    ) -> Result<()> {
+        let Some(upload) = self.upload.take() else {
+            anyhow::bail!("duplicate request completion");
+        };
+        let mut request = None;
+        let mut identity = self.identity.take();
+        let mut issue = None;
+        match upload.finish() {
+            Ok(Some(body)) => {
+                if matches!(self.kind, RequestKind::Pending(_))
+                    && serde_json::from_slice::<Value>(&body)
+                        .is_ok_and(|v| v.get("messages").is_none())
+                {
+                    self.kind = RequestKind::Metadata;
+                } else if let Some((chat, key)) = request::split(body, capture) {
+                    request = Some(Box::new(chat));
+                    identity = identity.or(key);
+                } else {
+                    // A malformed late message invalidates all earlier content references.
+                    *capture = ParsedCapture::new(event.exchange_id, event.sequence);
+                    issue = Some("invalid chat request");
+                }
+            }
+            Ok(None) => {}
+            Err(detail) => issue = Some(detail),
+        }
+        capture.inputs.push(ParsedEvent::RequestComplete {
+            ts_us,
+            complete: true,
+            body_bytes,
+            identity,
+            request,
+        });
+        if let Some(detail) = issue {
+            unparsed(capture, ts_us, "request", detail);
+        }
+        if let RequestKind::Pending(early) = &mut self.kind {
+            if let Some(early) = early.take() {
+                let mut response = Response::start(&self.method, early.head, capture);
+                for (observed, bytes) in early.chunks {
+                    response.push(&bytes, capture, observed);
+                }
+                self.response = Some(response);
+            }
+            self.kind = RequestKind::Chat;
+        }
+        Ok(())
+    }
+
     fn observe(
         &mut self,
         event: &TransportEvent,
@@ -125,57 +232,39 @@ impl Exchange {
                 if let Some(upload) = &mut self.upload
                     && upload.write(bytes).is_err()
                 {
-                    *upload = Upload::Unparsed;
-                    unparsed(capture, ts_us, "request", "invalid request encoding");
+                    *upload = self
+                        .kind
+                        .upload_error(capture, ts_us, "invalid request encoding");
                 }
             }
             EventKind::RequestComplete { bytes } => {
-                let Some(upload) = self.upload.take() else {
-                    anyhow::bail!("duplicate request completion");
-                };
-                let mut request = None;
-                let mut identity = None;
-                let mut issue = None;
-                if let Upload::Decoding { body, decoder } = upload {
-                    if decoder.finish().is_err() {
-                        issue = Some("incomplete request encoding");
-                    } else if let Some((chat, key)) = request::split(body.0.take(), capture) {
-                        request = Some(Box::new(chat));
-                        identity = key;
-                    } else {
-                        // A malformed late message invalidates all earlier content references.
-                        *capture = ParsedCapture::new(event.exchange_id, event.sequence);
-                        issue = Some("invalid chat request");
-                    }
-                }
-                capture.inputs.push(ParsedEvent::RequestComplete {
-                    ts_us,
-                    complete: true,
-                    body_bytes: (*bytes).try_into()?,
-                    identity,
-                    request,
-                });
-                if let Some(detail) = issue {
-                    unparsed(capture, ts_us, "request", detail);
-                }
+                self.complete_upload(event, ts_us, (*bytes).try_into()?, capture)?;
             }
             EventKind::ResponseStarted {
                 status,
                 headers,
                 content_headers,
             } => {
-                self.response = Some(Response::start(
-                    &self.method,
-                    status.as_u16(),
-                    headers,
-                    content_headers,
-                    capture,
-                    ts_us,
-                ));
+                let head =
+                    ResponseHead::record(status.as_u16(), headers, content_headers, capture, ts_us);
+                match &mut self.kind {
+                    RequestKind::Chat => {
+                        self.response = Some(Response::start(&self.method, head, capture))
+                    }
+                    RequestKind::Pending(early) => {
+                        *early = Some(EarlyResponse {
+                            head,
+                            chunks: Vec::new(),
+                        })
+                    }
+                    RequestKind::Metadata => {}
+                }
             }
             EventKind::ResponseChunk { bytes, .. } => {
                 if let Some(response) = &mut self.response {
                     response.push(bytes, capture, ts_us);
+                } else if let RequestKind::Pending(Some(early)) = &mut self.kind {
+                    early.chunks.push((ts_us, bytes.to_vec()));
                 }
             }
             EventKind::Completed { body, .. } | EventKind::Failed { body, .. } => {
@@ -187,7 +276,7 @@ impl Exchange {
                         ts_us,
                         complete: false,
                         body_bytes: req_bytes,
-                        identity: None,
+                        identity: self.identity.take(),
                         request: None,
                     });
                 }
@@ -270,7 +359,8 @@ enum Upload {
         body: DecodedBody,
         decoder: Box<dyn ContentWriter>,
     },
-    Unparsed,
+    Skipped,
+    Failed(&'static str),
 }
 
 impl Upload {
@@ -287,7 +377,20 @@ impl Upload {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Decoding { decoder, .. } => decoder.write_all(bytes),
-            Self::Unparsed => Ok(()),
+            Self::Skipped | Self::Failed(_) => Ok(()),
+        }
+    }
+
+    fn finish(self) -> Result<Option<Vec<u8>>, &'static str> {
+        match self {
+            Self::Decoding { body, decoder } => {
+                decoder
+                    .finish()
+                    .map_err(|_| "incomplete request encoding")?;
+                Ok(Some(body.0.take()))
+            }
+            Self::Skipped => Ok(None),
+            Self::Failed(detail) => Err(detail),
         }
     }
 }

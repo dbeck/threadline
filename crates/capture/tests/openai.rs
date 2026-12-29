@@ -420,23 +420,30 @@ fn invalid_uploads_keep_one_bounded_issue_and_no_partial_content() -> Result<()>
 }
 
 #[test]
-fn token_counting_bypasses_parsing_even_with_an_unsupported_encoding() -> Result<()> {
+fn token_counting_keeps_metadata_even_with_an_unsupported_encoding() -> Result<()> {
     let body = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
     for raw in [false, true] {
         let (_dir, mut writer, db) = store()?;
         let parser = OpenAiCapture::new(&mut writer);
         let mut parser = if raw { parser.with_raw() } else { parser };
         for event in [
-            start(A, "/v1/messages/count_tokens", "unknown"),
+            start(A, "/v1/messages/count_tokens?secret", "unknown"),
             chunk(A, 1, 0, body),
             complete(A, 2, body.len()),
         ] {
-            assert_eq!(parser.apply(&event)?, (None, vec![]));
+            assert!(parser.apply(&event)?.1.is_empty());
         }
         writer.close()?;
         assert_eq!(count(&db, "event"), if raw { 3 } else { 0 });
         assert_eq!(count(&db, "blob"), i64::from(raw));
-        for table in ["parsed_change", "capture_issue", "session", "turn", "step"] {
+        assert_eq!(count(&db, "parsed_change"), 2);
+        assert!(
+            matches!(&inputs(&db, 1)[0], ParsedEvent::ExchangeStarted { path: Some(path), .. } if path == "/v1/messages/count_tokens")
+        );
+        assert!(
+            matches!(&inputs(&db, 2)[0], ParsedEvent::RequestComplete { complete: true, request: None, body_bytes, .. } if *body_bytes == body.len() as i64)
+        );
+        for table in ["capture_issue", "session", "turn", "step"] {
             assert_eq!(count(&db, table), 0);
         }
     }

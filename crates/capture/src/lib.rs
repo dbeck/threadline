@@ -80,6 +80,10 @@ fn identity(headers: &RequestHeaders) -> Option<HarnessIdentity> {
     )
 }
 
+fn without_query(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(path, _)| path)
+}
+
 fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
     use EventKind::*;
     let (type_name, payload, chunk) = match &event.kind {
@@ -93,7 +97,7 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
             raw::REQUEST_STARTED,
             json!({
                 "method": method.as_str(),
-                "path": path,
+                "path": path.as_deref().map(without_query),
                 "content_headers": raw_content_headers(content_headers),
                 "connection_id": connection_id.to_string(),
                 "identity": identity(headers),

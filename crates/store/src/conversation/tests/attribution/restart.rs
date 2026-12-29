@@ -5,6 +5,8 @@ use super::*;
 use compaction::{ANSWER, carrying, compaction};
 use tools::{invoke, result};
 
+mod lifetime;
+
 type Table = Vec<Vec<rusqlite::types::Value>>;
 
 fn snapshot(db: &Connection) -> Result<Vec<Table>> {
@@ -55,6 +57,8 @@ fn with_body_key(n: u64, header: Option<&str>, prompt: &str) -> ParsedCapture {
 
 fn scenarios(name: &str) -> Vec<ParsedCapture> {
     match name {
+        "tied" => lifetime::tied_exchanges(),
+        "malformed" => lifetime::malformed_chat(),
         "side" => {
             let side = |n| {
                 let mut request = exchange(n, "c", Some("h"), &[("user", "hint")]);

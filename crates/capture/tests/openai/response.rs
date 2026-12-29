@@ -2,6 +2,7 @@ use super::*;
 use threadline_store::conversation::{ModelEvent, ResponseOutcome, Section};
 use threadline_transport::events::{BodySummary, Failure, ResponseHeaders};
 
+mod classification;
 mod outcomes;
 mod recovery;
 

@@ -134,6 +134,30 @@ impl ParsedCapture {
         Ok(())
     }
 
+    fn recorded_start(&self, db: &Connection, exchange: &str) -> Result<Option<ParsedEvent>> {
+        if self
+            .inputs
+            .iter()
+            .all(|input| matches!(input, ParsedEvent::CaptureIssue { .. }))
+        {
+            return Ok(None);
+        }
+        let mut statement = db.prepare_cached(
+            "SELECT inputs_json FROM parsed_change WHERE exchange_id=?1 ORDER BY change_seq",
+        )?;
+        let mut rows = statement.query([exchange])?;
+        while let Some(row) = rows.next()? {
+            let inputs: Vec<ParsedEvent> = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+            if let Some(start) = inputs
+                .into_iter()
+                .find(|i| matches!(i, ParsedEvent::ExchangeStarted { .. }))
+            {
+                return Ok(Some(start));
+            }
+        }
+        Ok(None)
+    }
+
     fn existing(&self, db: &Connection) -> Result<Option<i64>> {
         let row = db
             .query_row(
@@ -359,6 +383,8 @@ impl ConversationStore {
         let store = Store::open_writer(root.as_ref(), schema::Writer::Conversation)?;
         let (mut tracker, saved) = checkpoint::load(&store.db)?;
         let position = checkpoint::replay(&store, &mut tracker, saved)?;
+        // A streamed outcome can precede a transport terminal in the replay tail.
+        tracker.release_finished();
         let mut writer = Self {
             store,
             failed: false,
@@ -434,8 +460,14 @@ impl ConversationStore {
     ) -> Result<(Option<i64>, Vec<ModelEvent>)> {
         raw::validate_exchange_id(capture.exchange_id)?;
         let exchange = capture.exchange_id.to_string();
+        let recorded_start = if self.tracker.has_exchange(&exchange) {
+            None
+        } else {
+            capture.recorded_start(&self.store.db, &exchange)?
+        };
+        let released = recorded_start.is_some();
         self.tracker
-            .resolve_identity(&exchange, &mut capture.inputs);
+            .resolve_identity(&exchange, &mut capture.inputs, recorded_start);
         capture.check_issues()?;
         let store = &mut self.store;
         let existing = capture.existing(&store.db)?;
@@ -444,6 +476,7 @@ impl ConversationStore {
             capture.check_content(store, &[], true)?;
             return Ok((Some(seq), Vec::new()));
         }
+        ensure!(!released, "input after exchange completion");
         if capture.inputs.is_empty() && raw.is_none() {
             ensure!(capture.content.is_empty(), "content without parsed input");
             return Ok((None, Vec::new()));

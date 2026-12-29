@@ -145,6 +145,8 @@ pub(super) struct ConversationTracker {
     sessions: HashMap<String, Session>,
     turns: HashMap<String, Turn>,
     exchanges: HashMap<String, Exchange>,
+    #[serde(skip)]
+    next_start_order: usize,
     steps: HashMap<String, (String, String)>,
     sections: super::checkpoint::EmptyMap,
     threads: HashMap<String, Vec<ThreadAnchor>>,
@@ -180,6 +182,24 @@ mod call_pairs {
 }
 
 impl ConversationTracker {
+    pub(super) fn resume_start_order(&mut self) {
+        self.next_start_order = self
+            .exchanges
+            .values()
+            .map(|e| e.start_order)
+            .max()
+            .map_or(0, |order| order + 1);
+    }
+
+    pub(super) fn has_exchange(&self, id: &str) -> bool {
+        self.exchanges.contains_key(id)
+    }
+
+    pub(super) fn release_finished(&mut self) {
+        self.exchanges
+            .retain(|_, e| !e.session_id.is_empty() || e.last_open_input_us.is_some());
+    }
+
     pub(super) fn has_open_blocks(&self) -> bool {
         self.exchanges
             .values()
@@ -249,7 +269,7 @@ impl ConversationTracker {
                 request_headers,
                 response_headers: ResponseHeaders::default(),
                 ts_us,
-                start_order: self.exchanges.len(),
+                start_order: self.next_start_order,
                 last_open_input_us: Some(ts_us),
                 thread_request: None,
                 pending: Vec::new(),
@@ -258,6 +278,7 @@ impl ConversationTracker {
                 thread: Vec::new(),
             },
         );
+        self.next_start_order += 1;
     }
 
     fn upstream_responded(&mut self, exchange_id: &str, response_headers: ResponseHeaders) {

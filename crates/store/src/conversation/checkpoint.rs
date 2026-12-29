@@ -75,7 +75,9 @@ pub(super) fn load(db: &Connection) -> Result<(ConversationTracker, i64)> {
             && saved.checksum == checksum(position, saved.tracker),
         "incompatible or damaged conversation checkpoint"
     );
-    Ok((serde_json::from_str(saved.tracker.get())?, position))
+    let mut tracker: ConversationTracker = serde_json::from_str(saved.tracker.get())?;
+    tracker.resume_start_order();
+    Ok((tracker, position))
 }
 
 fn verify_content(

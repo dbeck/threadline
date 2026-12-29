@@ -4,11 +4,19 @@ use super::*;
 impl ConversationTracker {
     // The winning identity must travel with the request even when replay starts
     // after its headers. A body key can only fill an unstated identity.
-    pub(in crate::conversation) fn resolve_identity(&self, id: &str, inputs: &mut [ParsedEvent]) {
+    pub(in crate::conversation) fn resolve_identity(
+        &self,
+        id: &str,
+        inputs: &mut [ParsedEvent],
+        recorded_start: Option<ParsedEvent>,
+    ) {
         let mut stated = self
             .exchanges
             .get(id)
             .and_then(|e| e.harness_session.clone());
+        if let Some(ParsedEvent::ExchangeStarted { identity, .. }) = recorded_start {
+            stated = identity;
+        }
         for input in inputs {
             match input {
                 ParsedEvent::ExchangeStarted { identity, .. } => stated = identity.clone(),
@@ -31,6 +39,7 @@ impl ConversationTracker {
     ) -> Result<(Vec<ConversationUpdate>, Vec<CaptureIssue>)> {
         let mut updates = Vec::new();
         let mut issues = Vec::new();
+        let mut terminal = false;
         for input in inputs {
             if let Some(exchange) = self.exchanges.get(id)
                 && exchange.last_open_input_us.is_none()
@@ -184,27 +193,32 @@ impl ConversationTracker {
                 | ParsedEvent::UpstreamFailed {
                     ts_us, sections, ..
                 } => {
+                    terminal = true;
                     if let Some(update) = self.finish_partial(id, sections, *ts_us, &mut text)? {
                         updates.push(update);
                     }
                 }
                 ParsedEvent::CaptureIssue { issue_id, ts_us } => {
-                    if interrupted(issue_id, *ts_us)?
-                        && let Some(update) = self.finish_partial(id, &[], *ts_us, &mut text)?
-                    {
-                        updates.push(update);
+                    if interrupted(issue_id, *ts_us)? {
+                        terminal = true;
+                        if let Some(update) = self.finish_partial(id, &[], *ts_us, &mut text)? {
+                            updates.push(update);
+                        }
                     }
                 }
                 ParsedEvent::RequestComplete { request: None, .. } => {}
             }
         }
-        // The writer appends correlation diagnostics to the end of the change.
-        if let Some(exchange) = self.exchanges.get_mut(id)
-            && exchange.last_open_input_us.is_some()
-            && let Some(last) = inputs.last()
-        {
-            exchange.last_open_input_us =
-                Some(issues.last().map_or_else(|| last.ts_us(), |i| i.ts_us));
+        if let Some(exchange) = self.exchanges.get_mut(id) {
+            if terminal && exchange.session_id.is_empty() {
+                self.exchanges.remove(id);
+            } else if exchange.last_open_input_us.is_some()
+                && let Some(last) = inputs.last()
+            {
+                // The writer appends correlation diagnostics to the end of the change.
+                exchange.last_open_input_us =
+                    Some(issues.last().map_or_else(|| last.ts_us(), |i| i.ts_us));
+            }
         }
         Ok((updates, issues))
     }

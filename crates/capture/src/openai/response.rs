@@ -20,9 +20,15 @@ pub(super) struct Response {
     damaged: bool,
 }
 
-impl Response {
-    pub fn start(
-        method: &str,
+pub(super) struct ResponseHead {
+    ts_us: i64,
+    status: u16,
+    streaming: bool,
+    coding: Option<ContentEncoding>,
+}
+
+impl ResponseHead {
+    pub fn record(
         status: u16,
         headers: &ResponseHeaders,
         content: &ContentHeaders,
@@ -50,6 +56,23 @@ impl Response {
             lb_request_id: headers.lb_request_id.clone(),
             provider_receive_time: headers.provider_receive_time.clone(),
         });
+        Self {
+            ts_us,
+            status,
+            streaming,
+            coding,
+        }
+    }
+}
+
+impl Response {
+    pub fn start(method: &str, head: ResponseHead, capture: &mut ParsedCapture) -> Self {
+        let ResponseHead {
+            ts_us,
+            status,
+            streaming,
+            coding,
+        } = head;
         let decoded = DecodedBody::default();
         let bodyless = crate::decode::bodyless(method, status);
         let provider_error = status >= 400;

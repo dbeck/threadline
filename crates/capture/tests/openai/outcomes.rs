@@ -337,9 +337,10 @@ fn no_generation_for_bodyless_responses_or_failed_connections() -> Result<()> {
 fn early_responses_wait_for_the_upload_or_its_abandonment() -> Result<()> {
     let response = format!("{PREFIX}{DONE}");
     let request = encoding::encode("gzip", PROMPT);
-    for abandon in [true, false] {
+    for (abandon, raw) in [(true, false), (false, false), (true, true), (false, true)] {
         let (_dir, mut writer, db) = store()?;
-        let mut parser = OpenAiCapture::new(&mut writer);
+        let parser = OpenAiCapture::new(&mut writer);
+        let mut parser = if raw { parser.with_raw() } else { parser };
         let split = request.len() / 2;
         for e in [
             start(A, CHAT, "gzip"),
@@ -363,6 +364,7 @@ fn early_responses_wait_for_the_upload_or_its_abandonment() -> Result<()> {
             response_bytes: response.len() as u64,
         };
         parser.apply(&terminal(A, seq, 200, body, false))?;
+        assert_eq!(count(&db, "event"), if raw { seq as i64 + 1 } else { 0 });
         let change = inputs(&db, 3);
         let ParsedEvent::RequestComplete {
             complete,
