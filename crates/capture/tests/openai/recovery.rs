@@ -1,54 +1,8 @@
 use super::*;
-use rusqlite::types::Value as Cell;
-use std::collections::BTreeMap;
 
-type Table = Vec<Vec<Cell>>;
-
-fn snapshot(db: &Connection) -> Result<Vec<Table>> {
-    let mut tables = Vec::new();
-    for table in ["session", "turn", "step", "section", "context_entry"] {
-        let mut stmt = db.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
-        let columns = stmt.column_count();
-        let rows = stmt.query_map([], |row| {
-            (0..columns)
-                .map(|i| row.get(i))
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })?;
-        tables.push(rows.collect::<rusqlite::Result<_>>()?);
-    }
-    Ok(tables)
-}
-
-// Assign a single ordinal per identity across all five tables, including
-// forward references such as a context entry's target.
-fn normalized(db: &Connection, time: i64) -> Result<Vec<Table>> {
-    let mut ids = BTreeMap::new();
-    let mut tables = snapshot(db)?;
-    for cell in tables.iter_mut().flatten().flatten() {
-        match cell {
-            Cell::Text(text) if Uuid::parse_str(text).is_ok() => {
-                let ordinal = ids.len();
-                *text = ids
-                    .entry(text.clone())
-                    .or_insert_with(|| format!("id{ordinal}"))
-                    .clone();
-            }
-            Cell::Integer(t) if *t == time => *t = TIME,
-            _ => {}
-        }
-    }
-    Ok(tables)
-}
-
-fn parsed_hashes(db: &Connection) -> Result<Vec<String>> {
-    let mut stmt = db.prepare(
-        "SELECT DISTINCT b.hash FROM parsed_change c, json_tree(c.inputs_json) j
-        JOIN blob b ON b.hash=j.atom ORDER BY b.hash",
-    )?;
-    Ok(stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}
+#[path = "../../../../tests/conversation.rs"]
+mod conversation;
+use conversation::{normalized, parsed_hashes, snapshot, stripped_copy};
 
 const FINAL: &[u8] = br#"{"id":"second","choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"total_tokens":9}}"#;
 
@@ -108,7 +62,7 @@ fn independent_captures_preserve_the_model_through_chunking_compression_and_rete
                     if *res_bytes == size as i64
             ));
         }
-        let actual = (normalized(&db, time)?, parsed_hashes(&db)?);
+        let actual = (normalized(&db)?, parsed_hashes(&db)?);
         if let Some(expected) = &control {
             assert_eq!(&actual, expected, "{coding}");
         } else {
@@ -244,43 +198,6 @@ fn with_shared_chunk() -> Vec<TransportEvent> {
     end.sequence = events.len() as u64;
     events.push(end);
     events
-}
-
-fn stripped_copy(dir: &TempDir, db: &Connection) -> Result<TempDir> {
-    let copy = tempdir()?;
-    let target = copy.path().join("store.db");
-    db.execute("VACUUM INTO ?1", [target.to_str().unwrap()])?;
-    let stripped = Connection::open(target)?;
-    let hashes = parsed_hashes(&stripped)?;
-    let mut stmt = db.prepare("SELECT hash,path FROM blob")?;
-    let mut removed = 0;
-    let mut shared = 0;
-    for blob in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (hash, path) = blob?;
-        let raw: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM event WHERE json_extract(blobs,'$.chunk')=?1)",
-            [&hash],
-            |r| r.get(0),
-        )?;
-        if raw && !hashes.contains(&hash) {
-            stripped.execute("DELETE FROM blob WHERE hash=?1", [&hash])?;
-            removed += 1;
-        } else {
-            if raw {
-                shared += 1;
-                assert_eq!(fs::read(dir.path().join("blobs").join(&path))?, b"done");
-            }
-            let out = copy.path().join("blobs").join(&path);
-            fs::create_dir_all(out.parent().unwrap())?;
-            fs::copy(dir.path().join("blobs").join(path), out)?;
-        }
-    }
-    assert_eq!(shared, 1);
-    assert!(removed > 0);
-    stripped.execute("DELETE FROM event", [])?;
-    assert_eq!(count(&stripped, "event"), 0);
-    assert_eq!(parsed_hashes(&stripped)?, hashes);
-    Ok(copy)
 }
 
 #[test]

@@ -16,32 +16,19 @@ mod common;
 mod encoding;
 #[path = "common/proxy.rs"]
 mod proxy;
+#[path = "common/record.rs"]
+mod recorder;
 #[path = "record/supervision.rs"]
 mod supervision;
 
 use common::{assert_error, cli, stdout};
 use proxy::*;
+use recorder::{count, record};
 
 const CHAT: &str = "/v1/chat/completions";
 const PROMPT: &[u8] =
     br#"{"messages":[{"role":"user","content":"hello"}],"prompt_cache_key":"client"}"#;
 const ANSWER: &[u8] = br#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}"#;
-
-async fn record(root: &Path, origin: &TcpListener, raw: bool) -> Result<Proxy> {
-    let mut cmd = Command::new(BIN);
-    cmd.arg("record").arg("--store").arg(root).args([
-        "--route",
-        &format!("openai=127.0.0.1:0=http://{}", origin.local_addr()?),
-    ]);
-    if raw {
-        cmd.arg("--raw");
-    }
-    Proxy::launch(&mut cmd).await
-}
-
-fn count(db: &Connection, table: &str) -> Result<i64> {
-    Ok(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
-}
 
 // The client can receive the last byte before the writer commits the exchange.
 async fn wait_for(root: &Path, kind: &str, expected: i64) -> Result<()> {
