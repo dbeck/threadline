@@ -27,8 +27,8 @@ fn step(db: &Connection, id: &str, turn: &str, kind: &str, hash: Option<&str>) {
         "request"
     };
     db.execute(
-        "INSERT INTO step(step_id, turn_id, session_id, kind, direction, provenance, content_hash)
-         VALUES (?1, ?2, 's', ?3, ?4, 'observed', ?5)",
+        "INSERT INTO step(step_id, turn_id, session_id, kind, direction, provenance, content_hash, exchange_id)
+         VALUES (?1, ?2, 's', ?3, ?4, 'observed', ?5, 'exchange')",
         params![id, turn, kind, direction, hash],
     )
     .unwrap();
@@ -259,42 +259,6 @@ fn reads_only_committed_entries_while_the_writer_is_open() {
         stdout(context(root, "current")),
         format!("1\tToolResult\t$ToolResult:result:{hash}\trecalled\n").as_bytes()
     );
-}
-
-#[test]
-fn older_stores_stay_readable_without_schema_repairs() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let _store = Store::open(root).unwrap();
-    let db = Connection::open(root.join("store.db")).unwrap();
-    insert_turns(&db);
-    step(&db, "context", "current", "UserContext", None);
-    let hash = "a".repeat(64);
-    step(&db, "q", "past", "UserMessage", Some(&hash));
-    entry(&db, "e", 1, "UserMessage", "q", &hash);
-    let expected = stdout(context(root, "current"));
-    db.execute("DROP INDEX context_by_step", []).unwrap();
-    assert_eq!(stdout(context(root, "current")), expected);
-    let count = |name: &str| {
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name=?1",
-            [name],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap()
-    };
-    assert_eq!(count("context_by_step"), 0);
-    db.execute("DROP TABLE context_entry", []).unwrap();
-    assert_error(context(root, "current"), 1, "no such table: context_entry");
-    assert_eq!(count("context_entry"), 0);
-    assert_eq!(
-        stdout(cli(root, &["turn", "steps", "--turn-id", "current"])),
-        b"-\tUserContext\t-\n"
-    );
-    db.execute_batch("DROP TABLE step; DROP TABLE turn")
-        .unwrap();
-    assert_error(context(root, "current"), 1, "no such table: turn");
-    assert!(stdout(cli(root, &["store", "verify"])).starts_with(b"Verified indexed blobs:"));
 }
 
 #[test]

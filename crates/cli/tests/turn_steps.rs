@@ -61,8 +61,8 @@ fn insert(
         _ => "request",
     };
     db.execute(
-        "INSERT INTO step (step_id, turn_id, seq, kind, content_hash, session_id, direction, provenance)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'session', ?6, 'observed')",
+        "INSERT INTO step (step_id, turn_id, seq, kind, content_hash, session_id, direction, provenance, exchange_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'session', ?6, 'observed', 'exchange')",
         params![id, turn, seq, kind, hash, direction],
     ).unwrap();
 }
@@ -163,8 +163,8 @@ fn opens_a_listed_turn_beyond_the_recent_steps() {
     for seq in (1..=20).rev() {
         let id = format!("newer-{seq}");
         db.execute(
-            "INSERT INTO step (step_id, turn_id, session_id, seq, kind, direction, provenance, content_hash, ts_us)
-             VALUES (?1, 'newer', 'session', ?2, 'Prose', 'response', 'observed', ?3, 100 + ?2)",
+            "INSERT INTO step (step_id, turn_id, session_id, seq, kind, direction, provenance, content_hash, ts_us, exchange_id)
+             VALUES (?1, 'newer', 'session', ?2, 'Prose', 'response', 'observed', ?3, 100 + ?2, 'exchange')",
             params![id, seq, hash],
         ).unwrap();
         recent.push_str(&format!("$Prose:{id}:{hash}\n"));
@@ -290,47 +290,6 @@ fn malformed_members_leave_stdout_empty() {
 }
 
 #[test]
-fn reads_an_unindexed_store_without_migrating_it() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let store = Store::open(root).unwrap();
-    let db = Connection::open(root.join("store.db")).unwrap();
-    let hash = store.put("section", b"hello").unwrap();
-    insert_turn(&db, "t", 1, "completed");
-    insert(&db, "answer", Some("t"), Some(1), "Prose", Some(&hash));
-    let reference = format!("$Prose:answer:{hash}");
-    let expected = stdout(turn(root, &reference));
-    db.execute("DROP INDEX step_by_turn", []).unwrap();
-    assert_eq!(stdout(turn(root, &reference)), expected);
-    assert_eq!(stdout(by_id(root, "t")), expected);
-    let indexes: i64 = db
-        .query_row(
-            "SELECT count(*) FROM pragma_index_list('step') WHERE name = 'step_by_turn'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(indexes, 0);
-}
-
-#[test]
-fn reports_a_missing_step_table_for_both_selectors() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let store = Store::open(root).unwrap();
-    let db = Connection::open(root.join("store.db")).unwrap();
-    let hash = store.put("section", b"hello").unwrap();
-    insert_turn(&db, "t", 1, "completed");
-    db.execute("DROP TABLE step", []).unwrap();
-    assert_error(by_id(root, "t"), 1, "no such table: step");
-    assert_error(
-        turn(root, &format!("$Prose:answer:{hash}")),
-        1,
-        "no such table: step",
-    );
-}
-
-#[test]
 fn checks_selectors_before_opening_the_store() {
     let dir = tempdir().unwrap();
     let missing = dir.path().join("missing");
@@ -364,8 +323,6 @@ fn an_empty_turn_must_have_a_recorded_id() {
     let hash = store.put("section", b"answer").unwrap();
     insert(&db, "answer", Some("orphan"), Some(0), "Prose", Some(&hash));
     assert_error(by_id(root, "orphan"), 1, "no recorded turn matches orphan");
-    db.execute("DROP TABLE turn", []).unwrap();
-    assert_error(by_id(root, "orphan"), 1, "no such table: turn");
     let reference = format!("$Prose:answer:{hash}");
     assert_eq!(
         stdout(turn(root, &reference)),

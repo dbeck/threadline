@@ -122,7 +122,7 @@ async fn store_validation_precedes_binding() -> Result<()> {
             &version,
             "UPDATE meta SET value='10' WHERE key='schema_version'",
         )?;
-        reject(&version, "expected Threadline schema");
+        reject(&version, "unsupported Threadline schema 10");
 
         let recorded = dir.path().join("recorded");
         let origin = TcpListener::bind("127.0.0.1:0").await?;

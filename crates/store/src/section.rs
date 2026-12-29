@@ -78,8 +78,8 @@ mod tests {
         store.db.execute_batch(
             "INSERT INTO turn(turn_id,session_id,seq,kind,status,started_ts_us)
              VALUES ('t','s',0,'work','active',1);
-             INSERT INTO step(step_id,turn_id,session_id,kind,direction,provenance)
-             VALUES ('owner','t','s','UserContext','request','observed');",
+             INSERT INTO step(step_id,turn_id,session_id,kind,direction,provenance,exchange_id)
+             VALUES ('owner','t','s','UserContext','request','observed','exchange');",
         )?;
         let mut reader = schema::open_read_only(&dir.path().join("store.db"))?;
         let tx = reader.transaction()?;

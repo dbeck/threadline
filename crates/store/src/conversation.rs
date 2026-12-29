@@ -15,8 +15,8 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
-use crate::capture::{RawAppend, sync_blob};
-use crate::{EventRecord, Store, blobs, ids, raw, schema};
+use crate::raw::append::RawAppend;
+use crate::{EventRecord, Store, blobs, ids, raw};
 pub use events::{ModelEvent, ModelEventKind};
 pub use input::*;
 use rows::ConversationUpdate;
@@ -380,7 +380,7 @@ impl CaptureIssue {
 
 impl ConversationStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let store = Store::open_writer(root.as_ref(), schema::Writer::Conversation)?;
+        let store = Store::open(root)?;
         let (mut tracker, saved) = checkpoint::load(&store.db)?;
         let position = checkpoint::replay(&store, &mut tracker, saved)?;
         // A streamed outcome can precede a transport terminal in the replay tail.
@@ -500,7 +500,7 @@ impl ConversationStore {
         }
         capture.check_content(store, &updates, false)?;
         let raw_blob = match &raw {
-            Some(event) => event.publish(store, sync_blob)?,
+            Some(event) => event.publish(store)?,
             None => None,
         };
         let mut prepared = Vec::new();
@@ -510,7 +510,6 @@ impl ConversationStore {
             }
             let blob = store.prepare_blob(hash, &bytes)?;
             if !blob.indexed {
-                sync_blob(&store.root.join("blobs").join(&blob.relative), &store.root)?;
                 prepared.push((kind, blob));
             }
         }

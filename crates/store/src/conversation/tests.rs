@@ -1,9 +1,10 @@
 mod attribution;
 mod evidence;
 mod model;
+mod publication;
 
 use super::*;
-use crate::{CaptureStore, EventBlob, canonical};
+use crate::{EventBlob, canonical, schema};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -173,18 +174,7 @@ fn request() -> ParsedCapture {
 }
 
 #[test]
-fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
-    for raw in [true, false] {
-        let tmp = tempdir()?;
-        if raw {
-            drop(CaptureStore::open(tmp.path())?);
-        } else {
-            drop(Store::open(tmp.path())?);
-        }
-        std::fs::remove_file(tmp.path().join("writer.lock"))?;
-        assert!(ConversationStore::open(tmp.path()).is_err());
-        assert!(!tmp.path().join("writer.lock").exists());
-    }
+fn schema_and_checkpoint_are_checked_before_writing() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path();
     let mut store = ConversationStore::open(root)?;
@@ -194,8 +184,6 @@ fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
     store.close()?;
     let lock = root.join("writer.lock");
     std::fs::remove_file(&lock)?;
-    assert!(CaptureStore::open(root).is_err());
-    assert!(Store::open(root).is_err());
     assert!(crate::list_raw_exchanges(root, 1)?.is_empty());
     assert!(!lock.exists());
     let db = Connection::open(root.join("store.db"))?;
@@ -208,17 +196,34 @@ fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
     assert_eq!(state["parser_version"], 1);
     assert_eq!(state["tracker_version"], 1);
     assert_eq!(state["tracker"]["sessions"], json!({}));
-    for sql in [
-        "DELETE FROM checkpoint",
-        "UPDATE checkpoint SET format=2",
-        "UPDATE checkpoint SET last_change_seq=9",
-        "UPDATE checkpoint SET state=x'00'",
-        "UPDATE meta SET value='raw-v1' WHERE key='capture_format'",
-        "UPDATE meta SET value='10' WHERE key='schema_version'",
-        "DROP TABLE session",
-        "ALTER TABLE step DROP COLUMN provider_id",
-        "DROP INDEX parsed_change_by_exchange",
-        "CREATE TRIGGER stop BEFORE INSERT ON session BEGIN SELECT RAISE(ABORT,'test'); END",
+    for (sql, readable) in [
+        ("DELETE FROM checkpoint", true),
+        ("UPDATE checkpoint SET format=2", true),
+        ("UPDATE checkpoint SET last_change_seq=9", true),
+        ("UPDATE checkpoint SET state=x'00'", true),
+        ("DELETE FROM meta WHERE key='parsed_change_head'", true),
+        ("DELETE FROM meta WHERE key='schema_version'", false),
+        (
+            "UPDATE meta SET value='10' WHERE key='schema_version'",
+            false,
+        ),
+        ("DROP TABLE session", false),
+        ("CREATE TABLE unrelated(id TEXT)", false),
+        ("ALTER TABLE step DROP COLUMN provider_id", false),
+        ("ALTER TABLE event RENAME COLUMN payload TO bytes", false),
+        (
+            "DROP TABLE event; CREATE TABLE event(event_id TEXT,exchange_id TEXT NOT NULL,type TEXT NOT NULL,ts_us INTEGER NOT NULL,payload TEXT NOT NULL,blobs TEXT NOT NULL); CREATE INDEX event_by_type ON event(type,ts_us); CREATE INDEX event_by_exchange ON event(exchange_id,ts_us)",
+            false,
+        ),
+        ("DROP INDEX parsed_change_by_exchange", false),
+        (
+            "DROP INDEX event_by_exchange; CREATE INDEX event_by_exchange ON event(ts_us,exchange_id)",
+            false,
+        ),
+        (
+            "CREATE TRIGGER stop BEFORE INSERT ON session BEGIN SELECT RAISE(ABORT,'test'); END",
+            false,
+        ),
     ] {
         let tmp = tempdir()?;
         let path = tmp.path();
@@ -229,6 +234,7 @@ fn store_formats_and_checkpoint_are_checked_before_writing() -> Result<()> {
         let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
         let before = version()?;
         assert!(ConversationStore::open(path).is_err(), "{sql}");
+        assert_eq!(crate::verify(path).is_ok(), readable, "{sql}");
         assert!(!path.join("writer.lock").exists());
         assert_eq!(version()?, before);
     }

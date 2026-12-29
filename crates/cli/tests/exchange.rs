@@ -4,12 +4,15 @@ use std::process::{Command, Output};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use threadline_store::{CaptureStore, EventBlob, EventRecord, Store};
-use uuid::Uuid;
+use threadline_store::ConversationStore;
 
 #[path = "../../../tests/encoding.rs"]
 mod encoding;
 use encoding::encode;
+
+#[path = "common/events.rs"]
+mod events;
+use events::{append, start_with_encodings};
 
 const BIN: &str = env!("CARGO_BIN_EXE_threadline");
 const ID: &str = "01930000-0000-7000-8000-000000000001";
@@ -41,56 +44,12 @@ fn fails(output: Output, code: i32) {
     assert!(!output.stderr.is_empty());
 }
 
-fn append(
-    store: &mut CaptureStore,
-    id: &str,
-    sequence: u64,
-    kind: &str,
-    payload: Value,
-    bytes: Option<&[u8]>,
-) -> Result<()> {
-    let Value::Object(payload) = payload else {
-        panic!("expected object")
-    };
-    store.append(EventRecord {
-        exchange_id: Uuid::parse_str(id)?,
-        sequence,
-        ts_us: -5 - (sequence / 2) as i64,
-        type_name: kind,
-        payload,
-        blob: bytes.map(|bytes| EventBlob {
-            role: "chunk",
-            kind: "chunk",
-            bytes,
-        }),
-    })
-}
-
-fn start(store: &mut CaptureStore, id: &str) -> Result<()> {
+fn start(store: &mut ConversationStore, id: &str) -> Result<()> {
     start_with_encodings(store, id, json!(["identity", [254], "gzip"]))
 }
 
-fn start_with_encodings(store: &mut CaptureStore, id: &str, encodings: Value) -> Result<()> {
-    append(
-        store,
-        id,
-        0,
-        "raw_request_started",
-        json!({
-            "method": "POST",
-            "path": "/messages",
-            "content_headers": {
-                "content_type": [255, 65],
-                "content_encoding": encodings,
-                "content_length": null
-            }
-        }),
-        None,
-    )
-}
-
 fn recorded(root: &Path) -> Result<()> {
-    let mut store = CaptureStore::open(root)?;
+    let mut store = ConversationStore::open(root)?;
     start(&mut store, ID)?;
     for (i, bytes) in [b"abc", b"abc", b"xyz"].into_iter().enumerate() {
         append(
@@ -189,7 +148,7 @@ fn lists_by_id_and_preserves_every_occurrence_in_sequence_order() -> Result<()> 
 #[test]
 fn default_limit_selects_the_twenty_newest_ids() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let mut store = CaptureStore::open(tmp.path())?;
+    let mut store = ConversationStore::open(tmp.path())?;
     for n in 1..=21 {
         start(&mut store, &format!("01930000-0000-7000-8000-{n:012}"))?;
     }
@@ -231,21 +190,18 @@ fn distinguishes_usage_lookup_and_eligibility_errors_without_creating_a_store() 
     fails(exchange(&absent, &["list"]), 1);
     assert!(!absent.exists());
     let empty = tmp.path().join("empty");
-    let _writer = CaptureStore::open(&empty)?;
+    let _writer = ConversationStore::open(&empty)?;
     assert!(success(exchange(&empty, &["list"])).is_empty());
     fails(exchange(&empty, &["show", "--exchange-id", ID]), 1);
     fails(request(&empty), 1);
 
-    let legacy = tmp.path().join("legacy");
-    drop(Store::open(&legacy)?);
-    fails(exchange(&legacy, &["list"]), 1);
     for sql in [
-        "UPDATE meta SET value='other' WHERE key='capture_format'",
-        "CREATE TABLE session(id TEXT)",
-        "INSERT INTO turn(turn_id,session_id,seq,kind,status,started_ts_us) VALUES ('t','s',0,'work','open',0)",
+        "UPDATE meta SET value='10' WHERE key='schema_version'",
+        "DROP TABLE session",
+        "CREATE TABLE unrelated(id TEXT)",
     ] {
-        let mixed = tempfile::tempdir()?;
-        let root = mixed.path();
+        let damaged = tempfile::tempdir()?;
+        let root = damaged.path();
         recorded(root)?;
         Connection::open(root.join("store.db"))?.execute_batch(sql)?;
         std::fs::remove_file(root.join("writer.lock"))?;
@@ -291,7 +247,7 @@ fn rejects_invalid_metadata_even_outside_the_list_limit() -> Result<()> {
 fn a_consistent_prefix_still_requires_the_declared_blob_length() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let mut store = CaptureStore::open(root)?;
+    let mut store = ConversationStore::open(root)?;
     start(&mut store, ID)?;
     append(
         &mut store,
@@ -369,7 +325,7 @@ fn decoded_request(root: &Path, partial: bool) -> Output {
 }
 
 fn upload(root: &Path, fields: Value, body: &[u8], complete: bool) -> Result<()> {
-    let mut store = CaptureStore::open(root)?;
+    let mut store = ConversationStore::open(root)?;
     start_with_encodings(&mut store, ID, fields)?;
     let mut sequence = 1;
     for (index, chunk) in body.chunks(7).enumerate() {

@@ -131,8 +131,8 @@ mod tests {
         )?;
         let id = recorded_turn_id(&tx, "t")?;
         writer.db.execute(
-            "INSERT INTO step (step_id, turn_id, session_id, seq, kind, direction, provenance)
-             VALUES ('context', 't', 's', 0, 'UserContext', 'request', 'observed')",
+            "INSERT INTO step (step_id, turn_id, session_id, seq, kind, direction, provenance, exchange_id)
+             VALUES ('context', 't', 's', 0, 'UserContext', 'request', 'observed', 'exchange')",
             [],
         )?;
         assert!(read_turn_steps(&tx, id)?.steps.is_empty());

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use threadline_store::ConversationStore;
+use threadline_store::{ConversationStore, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -45,14 +45,8 @@ struct Evidence {
     chunk: Option<Vec<u8>>,
 }
 
-fn read_blob(root: &Path, hash: &str) -> Result<Vec<u8>> {
-    let path = root.join("blobs").join(&hash[..2]).join(&hash[2..4]);
-    Ok(std::fs::read(path.join(hash))?)
-}
-
 fn inspect_exchange(root: &Path, path: &str) -> Result<Vec<Evidence>> {
     let db = db(root)?;
-    // Checks the size and digest of every blob that is read directly below.
     let verified = Command::new(BIN)
         .arg("--store")
         .arg(root)
@@ -73,6 +67,7 @@ fn inspect_exchange(root: &Path, path: &str) -> Result<Vec<Evidence>> {
     assert!(shown.stderr.is_empty());
     let output = String::from_utf8(shown.stdout)?;
     let mut lines = output.lines();
+    let store = Store::open(root)?;
     let mut stmt = db.prepare(
         "SELECT type, payload, blobs, event_id, ts_us FROM event
          WHERE exchange_id=?1 ORDER BY event_id COLLATE BINARY",
@@ -99,7 +94,7 @@ fn inspect_exchange(root: &Path, path: &str) -> Result<Vec<Evidence>> {
         );
         let chunk = refs["chunk"]
             .as_str()
-            .map(|hash| read_blob(root, hash))
+            .map(|hash| store.get(hash))
             .transpose()?;
         records.push(Evidence {
             kind: row.get(0)?,

@@ -229,8 +229,7 @@ The command opens the capture read-only and checks all three fields against
 one recorded step. On success it writes the verified bytes to stdout exactly
 as stored, including binary content. A lookup or integrity error leaves stdout
 empty, prints the error on stderr, and exits with code 1. Usage errors exit
-with code 2. New stores start with an empty step table. Putting a blob stores
-its bytes without recording a step. SQLite may create `store.db-wal` and `store.db-shm`
+with code 2. SQLite may create `store.db-wal` and `store.db-shm`
 when a reader opens a database configured for write-ahead logging.
 
 ## Follow a step back to its turn
@@ -267,8 +266,7 @@ with the same start time appear in ascending turn ID order. Both filters match
 stored text exactly and apply before the limit. Use `--limit N` to request up
 to N matches, where N is a positive integer.
 
-An empty turn table or a filter with no matches produces empty output. A
-capture missing the turn table produces an error.
+A store without turns or a filter with no matches produces empty output.
 
 Copy the full turn ID from the first field to read that turn's steps. To read
 an answer, pass the content reference from its prose row to `step content`.

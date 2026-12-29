@@ -188,6 +188,23 @@ fn unsupported_databases_are_left_intact() {
 }
 
 #[test]
+fn unrelated_files_prevent_initialization() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("user-file");
+    fs::write(&file, b"content").unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    fs::remove_file(&file).unwrap();
+
+    let lock = dir.path().join("writer.lock");
+    fs::write(&lock, b"unrelated").unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    assert_eq!(fs::read(&lock).unwrap(), b"unrelated");
+    fs::write(&lock, b"").unwrap();
+    assert!(Store::open(dir.path()).is_ok());
+}
+
+#[test]
 fn verification_continues_after_malformed_rows_in_digest_order() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();

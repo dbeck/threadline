@@ -28,8 +28,8 @@ fn list(root: &Path) -> String {
 
 fn insert(db: &Connection, id: &str, kind: &str, hash: Option<&str>, time: Option<i64>) {
     db.execute(
-        "INSERT INTO step (step_id, session_id, kind, direction, provenance, content_hash, ts_us)
-         VALUES (?1, 'test-session', ?2, 'response', 'observed', ?3, ?4)",
+        "INSERT INTO step (step_id, session_id, kind, direction, provenance, content_hash, ts_us, exchange_id)
+         VALUES (?1, 'test-session', ?2, 'response', 'observed', ?3, ?4, 'exchange')",
         params![id, kind, hash, time],
     )
     .unwrap();

@@ -32,11 +32,16 @@ cargo run --locked -p threadline-store --example round_trip -- "$store_dir"
 
 ## Disk layout
 
-`store.db` contains the schema version and blob index. A blob with a hash
-beginning in `2cf2` lives at `blobs/2c/f2/<hash>`. The index records the
-path relative to `blobs/`, the kind, byte count, and codec (`none`).
-New stores also have a `step` table. Each row identifies a recorded occurrence
-and can reference its content by hash. Use `read_step_content(root, reference)` to read the
+Every store has the same tables and indexes in `store.db`. Opening a store
+that differs, or has another schema version, returns an error and leaves its
+data unchanged.
+
+A blob with a hash beginning in `2cf2` lives at `blobs/2c/f2/<hash>`. The
+`blob` table records the path relative to `blobs/`, the kind, byte count, and
+codec (`none`).
+
+Each row in the `step` table identifies a recorded occurrence and can reference
+its content by hash. Use `read_step_content(root, reference)` to read the
 verified bytes for one recorded step. The `turn` table records each turn’s owning
 session, sequence, kind, status, and timing. `list_turns` reads these rows across sessions.
 The `context_entry` table links an opening context step to the occurrences it recalls.
@@ -45,6 +50,9 @@ The `context_entry` table links an opening context step to the occurrences it re
 The `section` table stores occurrences owned by a step. `turn_sections_by_id` lists
 the sections attached to the opening context, and `read_section_content` reads
 the verified bytes for a section reference.
+
+`ConversationStore` records parsed conversations in these tables. It can also
+retain the original transport events in the `event` table.
 
 The writer places a complete file under `tmp/`, then publishes it at its hash
 path before inserting the index row. If registration fails, repeating the put

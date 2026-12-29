@@ -15,10 +15,10 @@ fn open(root: &Path) -> (Store, Connection) {
     db.execute_batch(
         "INSERT INTO turn(turn_id, session_id, seq, kind, status, started_ts_us) VALUES
          ('past','s',0,'work','completed',1), ('current','s',1,'work','completed',2);
-         INSERT INTO step(step_id, turn_id, session_id, kind, direction, provenance) VALUES
-         ('opening','current','s','UserContext','request','observed'),
-         ('message','current','s','UserMessage','request','observed'),
-         ('earlier','past','s','UserContext','request','observed');",
+         INSERT INTO step(step_id, turn_id, session_id, kind, direction, provenance, exchange_id) VALUES
+         ('opening','current','s','UserContext','request','observed','exchange'),
+         ('message','current','s','UserMessage','request','observed','exchange'),
+         ('earlier','past','s','UserContext','request','observed','exchange');",
     )
     .unwrap();
     (store, db)
@@ -249,10 +249,10 @@ fn content_detects_file_damage_while_the_listing_remains_readable() {
 }
 
 #[test]
-fn reports_lookup_and_schema_errors_without_repairing_the_store() {
+fn reports_unknown_turns_and_invalid_opening_contexts() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let (store, db) = open(root);
+    let (_store, db) = open(root);
     assert_error(
         sections(root, "unknown"),
         1,
@@ -276,39 +276,6 @@ fn reports_lookup_and_schema_errors_without_repairing_the_store() {
         1,
         "turn current has no opening context",
     );
-    let hash = store.put("params", b"{}").unwrap();
-    insert(
-        &db,
-        "earlier",
-        "provider",
-        0,
-        "ProviderContext",
-        Some(&hash),
-    );
-    let reference = format!("$ProviderContext:provider:{hash}");
-    db.execute_batch("DROP INDEX section_by_step; DROP TABLE context_entry")
-        .unwrap();
-    assert_eq!(
-        stdout(sections(root, "past")),
-        format!("0\tProviderContext\t{reference}\n").as_bytes()
-    );
-    assert_eq!(stdout(content(root, &reference)), b"{}");
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='section_by_step'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        0
-    );
-    db.execute("DROP TABLE section", []).unwrap();
-    assert_error(sections(root, "past"), 1, "no such table: section");
-    assert_error(content(root, &reference), 1, "no such table: section");
-    db.execute("DROP TABLE step", []).unwrap();
-    assert_error(sections(root, "past"), 1, "no such table: step");
-    db.execute("DROP TABLE turn", []).unwrap();
-    assert_error(sections(root, "past"), 1, "no such table: turn");
 }
 
 #[test]

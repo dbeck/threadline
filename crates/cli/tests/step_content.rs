@@ -18,8 +18,8 @@ fn command(root: &Path) -> Command {
 
 fn insert_step(db: &Connection, id: &str, kind: &str, direction: &str, hash: &str) {
     db.execute(
-        "INSERT INTO step (step_id, session_id, kind, direction, provenance, content_hash)
-         VALUES (?1, 'test-session', ?2, ?3, 'observed', ?4)",
+        "INSERT INTO step (step_id, session_id, kind, direction, provenance, content_hash, exchange_id)
+         VALUES (?1, 'test-session', ?2, ?3, 'observed', ?4, 'exchange')",
         [id, kind, direction, hash],
     )
     .unwrap();
@@ -133,26 +133,4 @@ fn reading_a_missing_store_does_not_create_it() {
         "store.db",
     );
     assert!(!root.exists());
-}
-
-#[test]
-fn a_blob_only_store_remains_readable_without_a_step_table() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let reference = format!("$Prose:{FIRST}:{HELLO}");
-    let store = Store::open(root).unwrap();
-    store.put("section", b"hello").unwrap();
-    drop(store);
-    let path = root.join("store.db");
-    let db = Connection::open(&path).unwrap();
-    db.execute("DROP TABLE step", []).unwrap();
-    drop(db);
-    let before = fs::read(&path).unwrap();
-    assert!(threadline_store::verify(root).unwrap().problems.is_empty());
-    assert_error(
-        command(root).arg(reference).output().unwrap(),
-        1,
-        "no such table: step",
-    );
-    assert_eq!(fs::read(&path).unwrap(), before);
 }

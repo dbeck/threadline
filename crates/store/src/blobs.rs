@@ -56,3 +56,12 @@ pub(crate) fn publish(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("publish blob {}", target.display()))?;
     Ok(())
 }
+
+/// Makes a published file durable, including the directories that lead to it.
+pub(crate) fn sync(path: &Path, root: &Path) -> Result<()> {
+    // A published orphan may have survived a process crash before its directory was synced.
+    for item in path.ancestors().take_while(|p| *p != root) {
+        fs::File::open(item)?.sync_all()?;
+    }
+    Ok(())
+}

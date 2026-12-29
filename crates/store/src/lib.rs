@@ -2,7 +2,6 @@
 
 mod blobs;
 pub mod canonical;
-mod capture;
 mod context;
 pub mod conversation;
 pub mod ids;
@@ -15,9 +14,9 @@ mod step;
 mod turn;
 mod verify;
 
-pub use capture::{CaptureStore, EventBlob, EventRecord};
 pub use context::{ContextEntry, TurnContext, turn_context_by_id};
 pub use conversation::{CaptureIssue, ConversationStore, IssueKind};
+pub use raw::append::{EventBlob, EventRecord};
 pub use raw::{
     ContentWriter, RawContentHeaders, RawDirection, RawEvent, RawExchangeSummary, RawHeaderValue,
     RawOutcome, list_raw_exchanges, raw_exchange_events, write_raw_exchange_content,
@@ -36,41 +35,38 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Row, params};
-use schema::Writer;
 
 pub struct Store {
     root: PathBuf,
     db: Connection,
+    // Tests replace this to simulate a disk that cannot make a file durable.
+    sync_blob: fn(&Path, &Path) -> Result<()>,
     _lock: File,
 }
 
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_writer(root.as_ref(), Writer::Store)
-    }
-
-    fn open_writer(root: &Path, writer: Writer) -> Result<Self> {
+        let root = root.as_ref();
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
         let lock_path = root.join("writer.lock");
         // Reject unrelated databases before creating or updating a writer lock.
         // schema::open rechecks the version under the lock.
-        schema::check_destination(&root, writer)?;
+        schema::check_destination(&root)?;
         let lock = lock::acquire(&lock_path)?;
-        if writer != Writer::Store && !root.join("store.db").try_exists()? {
-            schema::check_destination(&root, writer)?;
+        if !root.join("store.db").try_exists()? {
+            schema::check_destination(&root)?;
         }
-        let db = schema::open(&root, writer)?;
+        let db = schema::open(&root)?;
         fs::create_dir_all(root.join("blobs"))?;
         fs::create_dir_all(root.join("tmp"))?;
-        if writer != Writer::Store {
-            for directory in root.ancestors() {
-                File::open(directory)?.sync_all()?;
-            }
+        for directory in root.ancestors() {
+            File::open(directory)?.sync_all()?;
         }
         Ok(Self {
             root,
             db,
+            sync_blob: blobs::sync,
             _lock: lock,
         })
     }
@@ -85,6 +81,7 @@ impl Store {
         Ok(blob.hash)
     }
 
+    /// Publish and sync new content so that the caller can register it.
     fn prepare_blob(&self, hash: String, bytes: &[u8]) -> Result<PreparedBlob> {
         let relative = blobs::relative_path(&hash)?;
         let path = self.root.join("blobs").join(&relative);
@@ -98,6 +95,9 @@ impl Store {
             blobs::read(&path, &hash, size)?;
         } else {
             blobs::publish(&path, &self.root.join("tmp"), bytes)?;
+        }
+        if indexed_size.is_none() {
+            (self.sync_blob)(&path, &self.root)?;
         }
         Ok(PreparedBlob {
             hash,

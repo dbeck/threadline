@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use super::*;
-use crate::{CaptureStore, EventBlob, EventRecord};
+use crate::conversation::ParsedCapture;
+use crate::{ConversationStore, EventBlob, EventRecord};
 
 const ID: Uuid = Uuid::from_u128(0x01930000000070008000000000000001);
 
@@ -16,14 +17,29 @@ fn record(sequence: u64, type_name: &str, payload: Value) -> EventRecord<'_> {
     }
 }
 
-fn start(store: &mut CaptureStore) -> Result<()> {
-    store.append(record(0, REQUEST_STARTED, json!({
-        "method": "POST", "path": "/",
-        "content_headers": {"content_type": null, "content_encoding": [], "content_length": null}
-    })))
+fn append(store: &mut ConversationStore, event: EventRecord<'_>) -> Result<()> {
+    store.apply(
+        ParsedCapture::new(event.exchange_id, event.sequence),
+        Some(event),
+    )?;
+    Ok(())
 }
 
-fn append_chunk(store: &mut CaptureStore, sequence: u64) -> Result<()> {
+fn start(store: &mut ConversationStore) -> Result<()> {
+    append(
+        store,
+        record(
+            0,
+            REQUEST_STARTED,
+            json!({
+                "method": "POST", "path": "/",
+                "content_headers": {"content_type": null, "content_encoding": [], "content_length": null}
+            }),
+        ),
+    )
+}
+
+fn append_chunk(store: &mut ConversationStore, sequence: u64) -> Result<()> {
     let mut event = record(
         sequence,
         REQUEST_CHUNK,
@@ -34,13 +50,13 @@ fn append_chunk(store: &mut CaptureStore, sequence: u64) -> Result<()> {
         kind: "chunk",
         bytes: b"x",
     });
-    store.append(event)
+    append(store, event)
 }
 
 #[test]
 fn snapshot_pins_both_events_and_blob_registrations() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = CaptureStore::open(root.path())?;
+    let mut store = ConversationStore::open(root.path())?;
     start(&mut store)?;
     snapshot(root.path(), |db| {
         append_chunk(&mut store, 1)?;
@@ -60,12 +76,15 @@ fn snapshot_pins_both_events_and_blob_registrations() -> Result<()> {
 #[test]
 fn writes_each_occurrence_and_propagates_destination_errors() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = CaptureStore::open(root.path())?;
+    let mut store = ConversationStore::open(root.path())?;
     start(&mut store)?;
     for seq in 1..=32 {
         append_chunk(&mut store, seq)?;
     }
-    store.append(record(33, REQUEST_COMPLETE, json!({"bytes": 32})))?;
+    append(
+        &mut store,
+        record(33, REQUEST_COMPLETE, json!({"bytes": 32})),
+    )?;
     let mut bytes = [0; 32];
     assert!(write_raw_exchange_content(
         root.path(),
@@ -100,11 +119,11 @@ fn rejects_inconsistent_lifecycle_and_terminal_fields() -> Result<()> {
     let summary = json!({"request_bytes": 0, "response_bytes": 0, "request_complete": true});
     let completed = json!({"status": 413, "body": summary});
     let root = tempfile::tempdir()?;
-    let mut store = CaptureStore::open(root.path())?;
+    let mut store = ConversationStore::open(root.path())?;
     start(&mut store)?;
-    store.append(record(1, RESPONSE_STARTED, response))?;
-    store.append(record(2, REQUEST_COMPLETE, json!({"bytes": 0})))?;
-    store.append(record(3, COMPLETED, completed))?;
+    append(&mut store, record(1, RESPONSE_STARTED, response))?;
+    append(&mut store, record(2, REQUEST_COMPLETE, json!({"bytes": 0})))?;
+    append(&mut store, record(3, COMPLETED, completed))?;
     let events = raw_exchange_events(root.path(), ID)?;
     assert_eq!(events.len(), 4);
     let db = Connection::open(root.path().join("store.db"))?;
@@ -152,7 +171,7 @@ fn rejects_inconsistent_lifecycle_and_terminal_fields() -> Result<()> {
             ],
         )?;
     }
-    store.append(record(4, COMPLETED, events[3].payload.clone()))?;
+    append(&mut store, record(4, COMPLETED, events[3].payload.clone()))?;
     assert!(raw_exchange_events(root.path(), ID).is_err());
     db.execute("DELETE FROM event WHERE type='raw_completed'", [])?;
     let mut late = record(3, REQUEST_CHUNK, json!({"offset":0, "bytes":1}));
@@ -161,7 +180,7 @@ fn rejects_inconsistent_lifecycle_and_terminal_fields() -> Result<()> {
         kind: "chunk",
         bytes: b"x",
     });
-    store.append(late)?;
+    append(&mut store, late)?;
     assert!(raw_exchange_events(root.path(), ID).is_err());
     Ok(())
 }
@@ -169,7 +188,7 @@ fn rejects_inconsistent_lifecycle_and_terminal_fields() -> Result<()> {
 #[test]
 fn both_content_passes_see_the_same_headers_and_prefix_during_append() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = CaptureStore::open(root.path())?;
+    let mut store = ConversationStore::open(root.path())?;
     start(&mut store)?;
     append_chunk(&mut store, 1)?;
     let mut calls = 0;
@@ -187,7 +206,7 @@ fn both_content_passes_see_the_same_headers_and_prefix_during_append() -> Result
             calls += 1;
             if calls == 1 {
                 append_chunk(&mut store, 2)?;
-                store.append(record(3, REQUEST_COMPLETE, json!({"bytes": 2})))?;
+                append(&mut store, record(3, REQUEST_COMPLETE, json!({"bytes": 2})))?;
             }
             Ok(Box::new(output))
         },
@@ -226,10 +245,10 @@ fn finish_errors_stop_verification_or_fail_after_output() -> Result<()> {
     }
 
     let root = tempfile::tempdir()?;
-    let mut store = CaptureStore::open(root.path())?;
+    let mut store = ConversationStore::open(root.path())?;
     start(&mut store)?;
     append_chunk(&mut store, 1)?;
-    store.append(record(2, REQUEST_COMPLETE, json!({"bytes": 1})))?;
+    append(&mut store, record(2, REQUEST_COMPLETE, json!({"bytes": 1})))?;
     for (fail_pass, expected) in [(1, b"".as_slice()), (2, b"x")] {
         let mut bytes = Vec::new();
         let mut calls = 0;
