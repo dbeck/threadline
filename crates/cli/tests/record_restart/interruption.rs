@@ -98,7 +98,7 @@ async fn recover(run: &Run, mut proxy: Proxy, stream: Stream, point: Pause) -> R
     let inputs = run.inputs(&stream.id)?;
     let head = run.head()?;
     proxy.child.kill().await?;
-    let first = record(run.root(), &run.origin, false).await?;
+    let first = run.launch(false).await?;
     let recovered = snapshot(&run.db)?;
     let mut unchanged = recovered.clone();
     if point == Call {
@@ -110,7 +110,7 @@ async fn recover(run: &Run, mut proxy: Proxy, stream: Stream, point: Pause) -> R
     let expected = head + i64::from(!matches!(point, Done | InvalidUpload));
     assert_eq!(run.head()?, expected);
     first.stop().await?;
-    let second = record(run.root(), &run.origin, false).await?;
+    let second = run.launch(false).await?;
     assert_eq!(snapshot(&run.db)?, recovered);
     assert_eq!(run.head()?, expected);
     check_recovery(run, &stream.id, point, &inputs)?;
@@ -258,5 +258,65 @@ async fn a_committed_response_survives_an_invalid_upload_and_missing_eof() -> Re
         Duration::from_secs(10),
         compare_interruption(InvalidUpload, Anonymous),
     )
+    .await?
+}
+
+fn raw_events(run: &Run, id: &str) -> Result<Vec<String>> {
+    let mut stmt = run
+        .db
+        .prepare("SELECT type FROM event WHERE exchange_id=?1 ORDER BY event_id")?;
+    Ok(stmt
+        .query_map([id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+async fn pending_beside_completed(raw: bool) -> Result<()> {
+    let (mut run, proxy) = Run::start_routes(tempdir()?, raw, 2).await?;
+    let messages = history("first");
+    let body = json!({"model":"test","stream":true,"messages":&messages[..2]}).to_string();
+    let pending = pause(&run, &proxy, Call, &body, false).await?;
+    let other = [json!({"role":"user","content":"unrelated"})];
+    let completed = run
+        .chat_at(&proxy, 1, &other, None)
+        .await?
+        .reply(&run, "finished", "identity")
+        .await?;
+    let id = pending.id.clone();
+    let events = raw_events(&run, &id)?;
+    let inputs = run.inputs(&completed)?;
+    if raw {
+        let last = events.last().unwrap();
+        assert_eq!(last, "raw_response_chunk", "{events:?}");
+    } else {
+        assert!(events.is_empty());
+    }
+
+    run.origins.reverse();
+    let proxy = recover(&run, proxy, pending, Call).await?;
+    assert_eq!(raw_events(&run, &id)?, events);
+    assert_eq!(run.inputs(&completed)?, inputs);
+    let prior = snapshot(&run.db)?;
+    run.chat_at(&proxy, 0, &messages[3..4], None)
+        .await?
+        .reply(&run, "done", "identity")
+        .await?;
+    proxy.stop().await?;
+    assert!(snapshot(&run.db)?["step"].starts_with(&prior["step"]));
+    assert_eq!(count(&run.db, "session")?, 2);
+    assert_eq!(count(&run.db, "turn WHERE status='completed'")?, 2);
+    assert_eq!(count(&run.db, "capture_issue")?, 1);
+    check_result(&run, "first")?;
+    assert!(threadline_store::verify(run.root())?.problems.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovering_a_pending_call_leaves_the_other_listeners_exchange_unchanged() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        for raw in [false, true] {
+            pending_beside_completed(raw).await?;
+        }
+        Ok(())
+    })
     .await?
 }

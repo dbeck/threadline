@@ -21,29 +21,47 @@ mod interruption;
 #[allow(dead_code)]
 #[path = "common/proxy.rs"]
 mod proxy;
+#[allow(dead_code)]
 #[path = "common/record.rs"]
 mod recorder;
+#[path = "record_restart/routes.rs"]
+mod routes;
 #[path = "record_restart/stream.rs"]
 mod stream;
 
 use common::{cli, stdout};
 use conversation::{normalized, parsed_hashes, snapshot, stripped_copy};
-use proxy::{Proxy, db, headers, read_chunk};
-use recorder::{count, record};
+use proxy::{Proxy, db, headers, read_chunk, request_at};
+use recorder::{count, record_routes};
 use stream::*;
 
 struct Run {
     dir: TempDir,
     db: Connection,
-    origin: TcpListener,
+    origins: Vec<TcpListener>,
+}
+
+async fn launch(root: &Path, origins: &[TcpListener], raw: bool) -> Result<Proxy> {
+    record_routes(root, &origins.iter().collect::<Vec<_>>(), raw).await
 }
 
 impl Run {
     async fn start(dir: TempDir, raw: bool) -> Result<(Self, Proxy)> {
-        let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = record(dir.path(), &origin, raw).await?;
+        Self::start_routes(dir, raw, 1).await
+    }
+
+    async fn start_routes(dir: TempDir, raw: bool, routes: usize) -> Result<(Self, Proxy)> {
+        let mut origins = Vec::with_capacity(routes);
+        for _ in 0..routes {
+            origins.push(TcpListener::bind("127.0.0.1:0").await?);
+        }
+        let proxy = launch(dir.path(), &origins, raw).await?;
         let db = db(dir.path())?;
-        Ok((Self { dir, db, origin }, proxy))
+        Ok((Self { dir, db, origins }, proxy))
+    }
+
+    async fn launch(&self, raw: bool) -> Result<Proxy> {
+        launch(self.root(), &self.origins, raw).await
     }
 
     fn root(&self) -> &Path {
@@ -107,12 +125,9 @@ impl Run {
         proxy.child.kill().await?;
         assert!(self.checkpoint()? < head);
         if fresh {
-            record(self.root(), &self.origin, false)
-                .await?
-                .stop()
-                .await?;
+            self.launch(false).await?.stop().await?;
         }
-        let next = record(self.root(), &self.origin, raw).await?;
+        let next = self.launch(raw).await?;
         assert_eq!(self.head()?, head);
         if fresh {
             assert_eq!(self.checkpoint()?, head);
@@ -124,8 +139,19 @@ impl Run {
     }
 
     async fn chat(&self, proxy: &Proxy, messages: &[Value], header: bool) -> Result<Stream> {
+        let header = header.then_some(CLIENT);
+        self.chat_at(proxy, 0, messages, header).await
+    }
+
+    async fn chat_at(
+        &self,
+        proxy: &Proxy,
+        route: usize,
+        messages: &[Value],
+        header: Option<&str>,
+    ) -> Result<Stream> {
         let body = json!({"model":"test","stream":true,"messages":messages});
-        Stream::open(self, proxy, CHAT, &body.to_string(), header).await
+        Stream::open_at(self, proxy, route, CHAT, &body.to_string(), header).await
     }
 
     fn check_raw(&self, expected: &[String]) -> Result<()> {
@@ -316,19 +342,22 @@ async fn switching_retention_and_removing_raw_evidence_leave_the_same_conversati
     .await?
 }
 
-async fn parallel(restart: bool) -> Result<Run> {
-    let (run, mut proxy) = Run::start(tempdir()?, false).await?;
+// With two listeners each client sends its call through one and the result
+// through the other.
+async fn parallel(restart: bool, routes: usize) -> Result<Run> {
+    let (run, mut proxy) = Run::start_routes(tempdir()?, false, routes).await?;
+    let last = routes - 1;
     let a = history("A");
     let b = history("B");
     let left = run.chat(&proxy, &a[..2], false).await?;
-    let right = run.chat(&proxy, &b[..2], false).await?;
+    let right = run.chat_at(&proxy, last, &b[..2], None).await?;
     tokio::try_join!(left.tool(&run, "A"), right.tool(&run, "B"))?;
     let original = snapshot(&run.db)?;
     if restart {
         proxy = run.restart(proxy, false, false).await?;
     }
     let right = run.chat(&proxy, &b[..4], false).await?;
-    let left = run.chat(&proxy, &a[..4], false).await?;
+    let left = run.chat_at(&proxy, last, &a[..4], None).await?;
     tokio::try_join!(
         right.reply(&run, "B done", "identity"),
         left.reply(&run, "A done", "identity")
@@ -353,8 +382,12 @@ async fn parallel(restart: bool) -> Result<Run> {
 
 #[tokio::test]
 async fn parallel_results_find_their_own_call_and_a_repeat_opens_a_new_session() -> Result<()> {
-    timeout(Duration::from_secs(20), async {
-        compare(&parallel(false).await?, &parallel(true).await?)
+    timeout(Duration::from_secs(30), async {
+        let control = parallel(false, 1).await?;
+        for (restart, routes) in [(true, 1), (false, 2), (true, 2)] {
+            compare(&control, &parallel(restart, routes).await?)?;
+        }
+        Ok(())
     })
     .await?
 }

@@ -2,6 +2,7 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+pub const CLIENT: &str = "X-Session-Id: client";
 pub const CHAT: &str = "/v1/chat/completions";
 pub const PROSE: &str = r#"{"choices":[{"delta":{"content":"checking"}}]}"#;
 pub const FINISH: &str = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
@@ -43,20 +44,28 @@ impl Stream {
         body: &str,
         header: bool,
     ) -> Result<Self> {
+        let header = header.then_some(CLIENT);
+        Self::open_at(run, proxy, 0, path, body, header).await
+    }
+
+    pub async fn open_at(
+        run: &Run,
+        proxy: &Proxy,
+        route: usize,
+        path: &str,
+        body: &str,
+        header: Option<&str>,
+    ) -> Result<Self> {
         let previous = run.head()?;
-        let identity = if header {
-            "X-Session-Id: client\r\n"
-        } else {
-            ""
-        };
+        let identity = header.map_or(String::new(), |line| format!("{line}\r\n"));
         let request = format!(
             "POST {path} HTTP/1.1\r\nHost: local\r\n{identity}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let client = proxy.request(request.as_bytes()).await?;
-        let (socket, _) = timeout(Duration::from_secs(4), run.origin.accept())
+        let client = request_at(proxy.addresses[route], request.as_bytes()).await?;
+        let (socket, _) = timeout(Duration::from_secs(4), run.origins[route].accept())
             .await
-            .with_context(|| format!("origin received no request for {path}"))??;
+            .with_context(|| format!("origin {route} received no request for {path}"))??;
         let mut upstream = BufReader::new(socket);
         assert!(
             headers(&mut upstream)
@@ -66,21 +75,25 @@ impl Stream {
         let mut forwarded = vec![0; body.len()];
         upstream.read_exact(&mut forwarded).await?;
         assert_eq!(forwarded, body.as_bytes());
-        let id = loop {
-            let id = run
-                .db
-                .query_row(
-                    "SELECT exchange_id FROM parsed_change, json_each(inputs_json) input
-                     WHERE change_seq>?1 AND input.value ->> 'kind'='exchange_started'",
-                    [previous],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = id {
-                break id;
+        let id = timeout(Duration::from_secs(5), async {
+            loop {
+                let id = run
+                    .db
+                    .query_row(
+                        "SELECT exchange_id FROM parsed_change, json_each(inputs_json) input
+                         WHERE change_seq>?1 AND input.value ->> 'kind'='exchange_started'",
+                        [previous],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = id {
+                    return anyhow::Ok(id);
+                }
+                sleep(Duration::from_millis(5)).await;
             }
-            sleep(Duration::from_millis(5)).await;
-        };
+        })
+        .await
+        .with_context(|| format!("no exchange started for {path}"))??;
         Ok(Self {
             id,
             client,
@@ -120,7 +133,7 @@ impl Stream {
         self.chunk(format!("data: {data}\n\n").as_bytes()).await
     }
 
-    async fn finish(mut self, run: &Run) -> Result<String> {
+    pub async fn finish(mut self, run: &Run) -> Result<String> {
         self.upstream.write_all(b"0\r\n\r\n").await?;
         assert!(read_chunk(&mut self.client).await?.is_empty());
         run.wait(&self.id, "exchange_finished").await?;
