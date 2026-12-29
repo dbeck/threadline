@@ -21,15 +21,6 @@ use tokio::task::JoinSet;
 
 use forward::Forwarder;
 
-pub async fn serve(
-    listener: TcpListener,
-    upstream: Upstream,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    let forwarder = Forwarder::new(upstream, Duration::from_secs(10))?;
-    serve_connections(listener, forwarder, shutdown, Duration::from_secs(30), None).await
-}
-
 pub async fn serve_with_events(
     listener: TcpListener,
     upstream: Upstream,
@@ -53,7 +44,7 @@ pub fn prepare_with_events(
         forwarder,
         shutdown,
         Duration::from_secs(30),
-        Some(transport_events),
+        transport_events,
     ))
 }
 
@@ -62,7 +53,7 @@ async fn serve_connections(
     forwarder: Forwarder,
     shutdown: impl Future<Output = ()>,
     grace: Duration,
-    transport_events: Option<TransportEvents>,
+    transport_events: TransportEvents,
 ) -> Result<()> {
     let (drain, _) = watch::channel(());
     let mut connections = JoinSet::new();
@@ -74,7 +65,7 @@ async fn serve_connections(
             Some(result) = connections.join_next(), if !connections.is_empty() => { result?; }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let events = transport_events.clone().map(ConnectionEvents::new);
+                let events = ConnectionEvents::new(transport_events.clone());
                 connections.spawn(handle(stream, forwarder.clone(), drain.subscribe(), events));
             }
         }
@@ -105,9 +96,9 @@ async fn handle(
     stream: TcpStream,
     forwarder: Forwarder,
     mut drain: watch::Receiver<()>,
-    events: Option<ConnectionEvents>,
+    events: ConnectionEvents,
 ) {
-    let service = service_fn(|request| forwarder.forward(request, events.as_ref()));
+    let service = service_fn(|request| forwarder.forward(request, &events));
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .serve_connection(TokioIo::new(stream), service);
@@ -117,7 +108,7 @@ async fn handle(
             biased;
             change = drain.changed() => {
                 if change.is_err() {
-                    if let Some(events) = &events {events.cancel(Failure::ShutdownDeadline);}
+                    events.cancel(Failure::ShutdownDeadline);
                     break;
                 }
                 connection.as_mut().graceful_shutdown();
@@ -150,7 +141,7 @@ mod tests {
                     let _ = stopped.await;
                 },
                 Duration::from_secs(1),
-                Some(transport_events),
+                transport_events,
             ));
             let mut downstream = TcpStream::connect(address).await?;
             downstream
@@ -203,7 +194,7 @@ mod tests {
                     let _ = stopped.await;
                 },
                 Duration::from_millis(100),
-                Some(transport_events),
+                transport_events,
             ));
             let mut downstream = TcpStream::connect(address).await?;
             downstream

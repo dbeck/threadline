@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use threadline_store::Store;
+use threadline_store::ConversationStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -19,7 +19,11 @@ use encoding::encode;
 
 #[path = "common/proxy.rs"]
 mod proxy;
+#[allow(dead_code)]
+#[path = "common/record.rs"]
+mod recorder;
 use proxy::*;
+use recorder::record;
 
 async fn wait_for(root: &Path, kind: &str) -> Result<()> {
     let db = db(root)?;
@@ -41,9 +45,20 @@ struct Evidence {
     chunk: Option<Vec<u8>>,
 }
 
+fn read_blob(root: &Path, hash: &str) -> Result<Vec<u8>> {
+    let path = root.join("blobs").join(&hash[..2]).join(&hash[2..4]);
+    Ok(std::fs::read(path.join(hash))?)
+}
+
 fn inspect_exchange(root: &Path, path: &str) -> Result<Vec<Evidence>> {
     let db = db(root)?;
-    let store = Store::open(root)?;
+    // Checks the size and digest of every blob that is read directly below.
+    let verified = Command::new(BIN)
+        .arg("--store")
+        .arg(root)
+        .args(["store", "verify"])
+        .output()?;
+    assert!(verified.status.success(), "{verified:?}");
     let summary = listed(root, path)?;
     assert_eq!(summary.len(), 11);
     let id = &summary[0];
@@ -84,7 +99,7 @@ fn inspect_exchange(root: &Path, path: &str) -> Result<Vec<Evidence>> {
         );
         let chunk = refs["chunk"]
             .as_str()
-            .map(|hash| store.get(hash))
+            .map(|hash| read_blob(root, hash))
             .transpose()?;
         records.push(Evidence {
             kind: row.get(0)?,
@@ -139,8 +154,7 @@ async fn capture_binary_exchange() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("capture");
     let origin = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", origin.local_addr()?);
-    let proxy = Proxy::start(&root, &url, true).await?;
+    let proxy = record(&root, &origin, true).await?;
     let mut client = proxy
         .request(
             b"POST /data?private=1 HTTP/1.1\r\nHost: local\r\n\
@@ -237,31 +251,6 @@ async fn capture_binary_exchange() -> Result<()> {
             .iter()
             .any(|r| r.payload.to_string().contains("private"))
     );
-    let db = db(&root)?;
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )?,
-        7
-    );
-    for table in ["turn", "step", "section", "context_entry"] {
-        assert_eq!(
-            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                .get::<_, i64>(0))?,
-            0
-        );
-    }
-    assert!(
-        Command::new(BIN)
-            .arg("--store")
-            .arg(&root)
-            .args(["store", "verify"])
-            .output()?
-            .status
-            .success()
-    );
     Ok(())
 }
 
@@ -272,11 +261,11 @@ async fn interrupted_capture_preserves_its_prefix_and_restarts() -> Result<()> {
         let root = tmp.path();
         let origin = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", origin.local_addr()?);
-        let mut proxy = Proxy::start(root, &url, false).await?;
+        let mut proxy = record(root, &origin, true).await?;
         let second = Command::new(BIN)
             .arg("--store")
             .arg(root)
-            .args(["proxy", "--route", &format!("127.0.0.1:0={url}")])
+            .args(["proxy", "--route", &format!("openai=127.0.0.1:0={url}")])
             .output()?;
         assert_eq!(second.status.code(), Some(1));
         assert!(String::from_utf8(second.stderr)?.contains("another writer"));
@@ -296,7 +285,7 @@ async fn interrupted_capture_preserves_its_prefix_and_restarts() -> Result<()> {
         proxy.child.kill().await?;
         drop(upstream);
         drop(origin);
-        let proxy = Proxy::start(root, &url, false).await?;
+        let proxy = Proxy::record(root, &[url], true).await?;
         let mut client = proxy
             .request(b"GET /refused HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .await?;
@@ -331,12 +320,7 @@ async fn a_failed_append_stops_the_listener_even_during_drain() -> Result<()> {
         for interrupt in [false, true] {
             let tmp = tempfile::tempdir()?;
             let origin = TcpListener::bind("127.0.0.1:0").await?;
-            let proxy = Proxy::start(
-                tmp.path(),
-                &format!("http://{}", origin.local_addr()?),
-                true,
-            )
-            .await?;
+            let proxy = record(tmp.path(), &origin, true).await?;
             let _client = proxy
                 .request(b"POST /failure HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab")
                 .await?;
@@ -387,12 +371,7 @@ async fn early_replies_preserve_the_upload_disposition() -> Result<()> {
         for abandon in [false, true] {
             let root = tempfile::tempdir()?;
             let origin = TcpListener::bind("127.0.0.1:0").await?;
-            let proxy = Proxy::start(
-                root.path(),
-                &format!("http://{}", origin.local_addr()?),
-                false,
-            )
-            .await?;
+            let proxy = record(root.path(), &origin, true).await?;
             let mut client = proxy
                 .request(b"POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nabc")
                 .await?;
@@ -432,12 +411,7 @@ async fn distinguishes_provider_502_truncation_disconnect_and_rejection() -> Res
     timeout(Duration::from_secs(15), async {
         let root = tempfile::tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = Proxy::start(
-            root.path(),
-            &format!("http://{}", origin.local_addr()?),
-            true,
-        )
-        .await?;
+        let proxy = record(root.path(), &origin, true).await?;
         for path in ["provider", "truncated", "disconnect", "head"] {
             let method = if path == "head" { "HEAD" } else { "GET" };
             let connection = if path == "disconnect" {
@@ -524,12 +498,7 @@ async fn a_shutdown_deadline_drains_its_terminal_event() -> Result<()> {
     timeout(Duration::from_secs(45), async {
         let root = tempfile::tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = Proxy::start(
-            root.path(),
-            &format!("http://{}", origin.local_addr()?),
-            true,
-        )
-        .await?;
+        let proxy = record(root.path(), &origin, true).await?;
         let _client = proxy
             .request(b"GET /grace HTTP/1.1\r\nHost: x\r\n\r\n")
             .await?;
@@ -550,9 +519,9 @@ async fn a_stalled_tls_handshake_records_the_local_deadline() -> Result<()> {
     timeout(Duration::from_secs(20), async {
         let root = tempfile::tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = Proxy::start(
+        let proxy = Proxy::record(
             root.path(),
-            &format!("https://{}", origin.local_addr()?),
+            &[format!("https://{}", origin.local_addr()?)],
             true,
         )
         .await?;
@@ -581,13 +550,13 @@ async fn pause_and_resume_capture() -> Result<()> {
     use threadline_transport::events::TransportEvents;
     use tokio::sync::oneshot;
     let root = tempfile::tempdir()?;
-    let mut store = threadline_store::CaptureStore::open(root.path())?;
+    let store = ConversationStore::open(root.path())?;
     let events = TransportEvents::default();
     let mut receiver = events.subscribe(1, 1)?;
     let (resume, paused) = oneshot::channel::<()>();
     let writer = tokio::task::spawn_blocking(move || {
         paused.blocking_recv()?;
-        threadline_capture::record(&mut receiver, &mut store)
+        threadline_capture::record(&mut receiver, store, true)
     });
     let origin = TcpListener::bind("127.0.0.1:0").await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -641,12 +610,7 @@ async fn interleaved_exchanges_keep_independent_sequences_and_offsets() -> Resul
     timeout(Duration::from_secs(12), async {
         let root = tempfile::tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = Proxy::start(
-            root.path(),
-            &format!("http://{}", origin.local_addr()?),
-            true,
-        )
-        .await?;
+        let proxy = record(root.path(), &origin, true).await?;
         let mut first = proxy
             .request(b"POST /first HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na")
             .await?;
@@ -692,7 +656,7 @@ async fn decodes_captured_uploads_and_responses_without_changing_evidence() -> R
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = Proxy::start(root, &format!("http://{}", origin.local_addr()?), true).await?;
+        let proxy = record(root, &origin, true).await?;
         let request = b"request\0\xff";
         let response = b"\x80response\n";
         let mut cases = Vec::new();
@@ -770,7 +734,7 @@ async fn bodyless_responses_need_no_compressed_frame() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = Proxy::start(root, &format!("http://{}", origin.local_addr()?), true).await?;
+        let proxy = record(root, &origin, true).await?;
         for (method, status, length) in [
             ("HEAD", "200 OK", "Content-Length: 42\r\n"),
             ("GET", "304 Not Modified", "Content-Length: 42\r\n"),
@@ -804,7 +768,7 @@ async fn valid_gzip_prefix_still_requires_transport_opt_in() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = Proxy::start(root, &format!("http://{}", origin.local_addr()?), true).await?;
+        let proxy = record(root, &origin, true).await?;
         let mut client = proxy
             .request(b"POST /prefix HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
             .await?;

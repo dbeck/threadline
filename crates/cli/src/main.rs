@@ -19,10 +19,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Forward HTTP requests to a single upstream.
+    /// Forward HTTP requests. With --store <DIR>, record conversations too.
+    #[command(after_help = r"Example with two model servers
+
+  threadline proxy --store ./conversation \
+    --route openai=127.0.0.1:8787=http://127.0.0.1:11434 \
+    --route openai=127.0.0.1:8790=http://127.0.0.1:8000")]
     Proxy {
-        #[arg(long, value_name = "LISTEN=URL")]
-        route: String,
+        /// Repeat --route to serve several listeners. Recording requires the protocol openai.
+        #[arg(long = "route", required = true, value_name = "[PROTOCOL=]LISTEN=URL")]
+        routes: Vec<String>,
+        /// Retain transport events and original body bytes on every route. Requires --store.
+        /// Stored conversations can contain sensitive data even without --raw.
+        #[arg(long)]
+        raw: bool,
     },
     #[command(flatten)]
     Capture(CaptureCommand),
@@ -30,21 +40,6 @@ enum Command {
 
 #[derive(Subcommand)]
 enum CaptureCommand {
-    /// Forward requests and record conversations. Requires --store <DIR>.
-    #[command(after_help = r"Example with two model servers
-
-  threadline record --store ./conversation \
-    --route openai=127.0.0.1:8787=http://127.0.0.1:11434 \
-    --route openai=127.0.0.1:8790=http://127.0.0.1:8000")]
-    Record {
-        /// Use openai for the protocol. Repeat --route to record several listeners in one store.
-        #[arg(long = "route", required = true, value_name = "PROTOCOL=LISTEN=URL")]
-        routes: Vec<String>,
-        /// Retain transport events and original body bytes on every route.
-        /// Stored conversations can contain sensitive data even without --raw.
-        #[arg(long)]
-        raw: bool,
-    },
     /// Inspect recorded HTTP exchanges.
     #[command(subcommand)]
     Exchange(exchange::ExchangeCommand),
@@ -114,11 +109,6 @@ enum TurnCommand {
 
 fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCode> {
     match command {
-        CaptureCommand::Record { routes, raw } => {
-            let routes = proxy::recording_routes(&routes)
-                .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, format!("{err:#}")));
-            proxy::record(routes, store, raw)?
-        }
         CaptureCommand::Exchange(command) => exchange::run(&store, command)?,
         CaptureCommand::Store(StoreCommand::Verify) => {
             let report = threadline_store::verify(store)?;
@@ -225,14 +215,16 @@ fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> ! {
     Cli::command().error(kind, message).exit()
 }
 
-fn parse_route(value: &str) -> proxy::Route {
-    proxy::Route::parse(value).unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, err))
-}
-
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match (cli.command, cli.store) {
-        (Command::Proxy { route }, store) => {
-            proxy::run(parse_route(&route), store)?;
+        (Command::Proxy { raw: true, .. }, None) => usage_error(
+            ErrorKind::MissingRequiredArgument,
+            "--raw requires --store <DIR>",
+        ),
+        (Command::Proxy { routes, raw }, store) => {
+            let routes = proxy::routes(&routes, store.is_some())
+                .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, format!("{err:#}")));
+            proxy::run(routes, store, raw)?;
             Ok(ExitCode::SUCCESS)
         }
         (Command::Capture(command), Some(store)) => run_capture(store, command),

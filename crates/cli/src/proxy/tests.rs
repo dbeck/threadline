@@ -5,30 +5,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-async fn writer_panic<S>(open: impl FnOnce() -> Result<S> + Send + 'static) -> Result<()> {
-    let route = Route::parse("127.0.0.1:0=http://localhost:1")?;
-    let result = timeout(
-        Duration::from_secs(5),
-        capture(vec![route], pending(), open, |_, _| {
-            panic!("injected panic")
-        }),
-    )
-    .await?;
-    let error = result.unwrap_err();
-    assert_eq!(error.to_string(), "capture writer panicked");
-    Ok(())
-}
-
 #[tokio::test]
 async fn a_writer_panic_fails_capture_and_releases_the_store() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().to_owned();
-    writer_panic(move || CaptureStore::open(path)).await?;
-    CaptureStore::open(root.path())?;
-
-    let root = tempfile::tempdir()?;
-    let path = root.path().to_owned();
-    writer_panic(move || ConversationStore::open(path)).await?;
+    let route = Route::parse("127.0.0.1:0=http://localhost:1")?;
+    let result = timeout(
+        Duration::from_secs(5),
+        capture(
+            vec![route],
+            pending(),
+            move || ConversationStore::open(path),
+            |_, _| panic!("injected panic"),
+        ),
+    )
+    .await?;
+    assert_eq!(result.unwrap_err().to_string(), "capture writer panicked");
     ConversationStore::open(root.path())?.close()
 }
 

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn help_shows_how_to_record_two_servers() -> Result<()> {
     let output = std::process::Command::new(BIN)
-        .args(["record", "--help"])
+        .args(["proxy", "--help"])
         .output()?;
     let help = String::from_utf8(stdout(output))?;
     assert!(help.contains("Repeat --route"));
@@ -29,12 +29,12 @@ async fn rejects_invalid_routes_before_preparing_the_first_listener() -> Result<
         (
             &first,
             "127.0.0.1:0=http://localhost:2:openai",
-            "PROTOCOL=LISTEN=URL",
+            "openai=LISTEN=URL",
         ),
         (
             &first,
             "auto=127.0.0.1:0=http://localhost:2",
-            "PROTOCOL=LISTEN=URL",
+            "openai=LISTEN=URL",
         ),
         (
             &first,
@@ -58,7 +58,7 @@ async fn rejects_invalid_routes_before_preparing_the_first_listener() -> Result<
             Command::new(BIN)
                 .arg("--store")
                 .arg(&root)
-                .args(["record", "--route", a, "--route", b])
+                .args(["proxy", "--route", a, "--route", b])
                 .kill_on_drop(true)
                 .output(),
         )
@@ -73,27 +73,33 @@ async fn rejects_invalid_routes_before_preparing_the_first_listener() -> Result<
 }
 
 #[tokio::test]
-async fn both_proxy_modes_still_reject_repeated_routes() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path().join("absent");
-    let route = "127.0.0.1:0=http://127.0.0.1:1";
-    for store in [false, true] {
+async fn forwards_two_routes_without_creating_files() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let dir = tempdir()?;
+        let origins = [
+            TcpListener::bind("127.0.0.1:0").await?,
+            TcpListener::bind("127.0.0.1:0").await?,
+        ];
         let mut cmd = Command::new(BIN);
-        if store {
-            cmd.arg("--store").arg(&root);
+        cmd.current_dir(dir.path()).arg("proxy");
+        for (protocol, origin) in ["", "openai="].iter().zip(&origins) {
+            let url = format!("http://{}", origin.local_addr()?);
+            cmd.arg("--route")
+                .arg(format!("{protocol}127.0.0.1:0={url}"));
         }
-        let output = timeout(
-            Duration::from_secs(5),
-            cmd.args(["proxy", "--route", route, "--route", route])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("Listening on"));
-        assert_error(output, 2, "--route");
-        assert!(!root.exists());
-    }
-    Ok(())
+        let proxy = Proxy::launch_routes(&mut cmd, origins.len()).await?;
+        let mut sockets = Vec::new();
+        for (address, origin) in proxy.addresses.iter().zip(&origins) {
+            sockets.push(chat_request(*address, origin, CHAT, PROMPT).await?);
+        }
+        for socket in sockets.into_iter().rev() {
+            reply(socket, ANSWER).await?;
+        }
+        proxy.stop().await?;
+        assert!(std::fs::read_dir(dir.path())?.next().is_none());
+        anyhow::Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -103,7 +109,7 @@ async fn later_tls_failure_announces_no_listener_and_releases_the_store() -> Res
         let root = dir.path().join("conversation");
         let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
         let output = Command::new(BIN)
-            .arg("record")
+            .arg("proxy")
             .arg("--store")
             .arg(&root)
             .args([

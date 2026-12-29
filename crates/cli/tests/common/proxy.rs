@@ -16,21 +16,16 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    pub async fn start(root: &Path, url: &str, store_first: bool) -> Result<Self> {
-        let route = format!("127.0.0.1:0={url}");
+    pub async fn record(root: &Path, urls: &[String], raw: bool) -> Result<Self> {
         let mut cmd = AsyncCommand::new(BIN);
-        if store_first {
-            cmd.arg("--store").arg(root);
+        cmd.arg("proxy").arg("--store").arg(root);
+        for url in urls {
+            cmd.arg("--route").arg(format!("openai=127.0.0.1:0={url}"));
         }
-        cmd.args(["proxy", "--route", &route]);
-        if !store_first {
-            cmd.arg("--store").arg(root);
+        if raw {
+            cmd.arg("--raw");
         }
-        Self::launch(&mut cmd).await
-    }
-
-    pub async fn launch(cmd: &mut AsyncCommand) -> Result<Self> {
-        Self::launch_routes(cmd, 1).await
+        Self::launch_routes(&mut cmd, urls.len()).await
     }
 
     pub async fn launch_routes(cmd: &mut AsyncCommand, routes: usize) -> Result<Self> {

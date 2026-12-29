@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use http::uri::Authority;
-use threadline_store::{CaptureStore, ConversationStore};
+use threadline_store::ConversationStore;
 use threadline_transport::events::{EventReceiver, TransportEvents};
-use threadline_transport::{Upstream, prepare_with_events, serve};
+use threadline_transport::{Upstream, prepare_with_events};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -38,13 +38,21 @@ impl Route {
     }
 }
 
-pub(super) fn recording_routes(specs: &[String]) -> Result<Vec<Route>> {
+pub(super) fn routes(specs: &[String], recording: bool) -> Result<Vec<Route>> {
     let mut routes = Vec::with_capacity(specs.len());
     let mut listeners = HashSet::new();
     for (index, spec) in specs.iter().enumerate() {
         let position = index + 1;
-        let Some(("openai", value)) = spec.split_once('=') else {
-            anyhow::bail!("route {position}: expected PROTOCOL=LISTEN=URL with protocol openai");
+        let value = match spec.split_once('=') {
+            Some(("openai", route)) => route,
+            _ if recording => {
+                anyhow::bail!("route {position}: recording requires openai=LISTEN=URL")
+            }
+            // A listener address contains a colon and a protocol name never does.
+            Some((prefix, _)) if !prefix.contains(':') => anyhow::bail!(
+                "route {position}: expected [openai=]LISTEN=URL with LISTEN as HOST:PORT"
+            ),
+            _ => spec,
         };
         let route = Route::parse(value).with_context(|| format!("route {position}"))?;
         let listener = &route.listen;
@@ -59,28 +67,21 @@ pub(super) fn recording_routes(specs: &[String]) -> Result<Vec<Route>> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub(super) async fn run(route: Route, root: Option<PathBuf>) -> Result<()> {
-    let Some(root) = root else {
-        return forward(route).await;
+pub(super) async fn run(
+    routes: Vec<Route>,
+    store: Option<PathBuf>,
+    retain_raw: bool,
+) -> Result<()> {
+    let interrupt = tokio::signal::ctrl_c();
+    let Some(root) = store else {
+        let (_writer, failed) = oneshot::channel();
+        return serve_routes(routes, interrupt, TransportEvents::default(), failed).await;
     };
     capture(
-        vec![route],
-        tokio::signal::ctrl_c(),
-        move || CaptureStore::open(root),
-        |receiver, mut store| threadline_capture::record(receiver, &mut store),
-    )
-    .await
-}
-
-#[tokio::main(flavor = "current_thread")]
-pub(super) async fn record(routes: Vec<Route>, root: PathBuf, retain_raw: bool) -> Result<()> {
-    capture(
         routes,
-        tokio::signal::ctrl_c(),
+        interrupt,
         move || ConversationStore::open(root),
-        move |receiver, store| {
-            threadline_capture::record_conversations(receiver, store, retain_raw)
-        },
+        move |receiver, store| threadline_capture::record(receiver, store, retain_raw),
     )
     .await
 }
@@ -217,31 +218,6 @@ async fn announce(
         eprintln!("Listening on {address}");
     }
     Ok(true)
-}
-
-async fn forward(route: Route) -> Result<()> {
-    let listener = TcpListener::bind(route.listen.as_str())
-        .await
-        .context("bind proxy listener")?;
-    let address = listener.local_addr()?;
-    let (shutdown, stopped) = oneshot::channel();
-    let server = serve(listener, route.upstream, async {
-        let _ = stopped.await;
-    });
-    tokio::pin!(server);
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
-    if !announce(&mut interrupt, [address]).await? {
-        return Ok(());
-    }
-    tokio::select! {
-        result = &mut server => result,
-        signal = &mut interrupt => {
-            signal.context("listen for Ctrl-C")?;
-            let _ = shutdown.send(());
-            server.await
-        }
-    }
 }
 
 #[cfg(test)]

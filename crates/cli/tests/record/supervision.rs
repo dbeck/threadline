@@ -1,5 +1,7 @@
 use std::io::ErrorKind;
 
+use threadline_store::ConversationStore;
+
 use super::*;
 
 #[tokio::test]
@@ -9,46 +11,53 @@ async fn usage_errors_leave_the_store_and_listener_untouched() -> Result<()> {
     let occupied = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("{}=http://localhost:1", occupied.local_addr()?);
     let route = format!("openai={base}");
-    let args = ["record", "--route", &route];
-    let missing = Command::new(BIN).args(args).output().await?;
-    assert_error(missing, 2, "--store");
-    for invalid in [
-        &base,
-        &format!("={base}"),
-        &format!("auto={base}"),
-        &format!("raw={base}"),
-        &format!("unknown={base}"),
-        &format!("{base}:openai"),
-    ] {
+    let args = ["proxy", "--route", &route];
+    let missing = Command::new(BIN).args(args).arg("--raw").output().await?;
+    assert_error(missing, 2, "--raw requires --store");
+    for prefix in ["=", "auto=", "raw=", "unknown="] {
+        let route = format!("{prefix}{base}");
+        let forward = Command::new(BIN)
+            .args(["proxy", "--route", &route])
+            .output()
+            .await?;
+        assert_error(forward, 2, "expected [openai=]LISTEN=URL");
         assert_error(
-            cli(&root, &["record", "--route", invalid]),
+            cli(&root, &["proxy", "--route", &route]),
             2,
-            "PROTOCOL=LISTEN=URL",
+            "recording requires openai=LISTEN=URL",
+        );
+        assert!(!root.exists());
+    }
+    for route in [&base, &format!("{base}:openai")] {
+        assert_error(
+            cli(&root, &["proxy", "--route", route]),
+            2,
+            "recording requires openai=LISTEN=URL",
         );
         assert!(!root.exists());
     }
     assert_error(
-        cli(&root, &["record", "--route", "openai=127.0.0.1:0"]),
+        cli(&root, &["proxy", "--route", "openai=127.0.0.1:0"]),
         2,
         "expected '=' between the listener address and destination URL",
     );
     assert!(!root.exists());
     for options in [
-        vec!["record"],
-        vec!["record", "--route", "openai==http://localhost:1"],
-        vec!["record", "--route", "openai=127.0.0.1:0="],
+        vec!["proxy"],
+        vec!["proxy", "--route", "openai==http://localhost:1"],
+        vec!["proxy", "--route", "openai=127.0.0.1:0="],
         vec![
-            "record",
+            "proxy",
             "--route",
             "openai=127.0.0.1:0=http://localhost:bad",
         ],
-        vec!["record", "--route", &route, "--protocol", "openai"],
+        vec!["proxy", "--route", &route, "--protocol", "openai"],
     ] {
         assert_error(cli(&root, &options), 2, "error:");
         assert!(!root.exists());
     }
     assert_error(cli(&root, &args), 1, "bind proxy listener");
-    threadline_store::ConversationStore::open(&root)?.close()
+    ConversationStore::open(&root)?.close()
 }
 
 #[tokio::test]
@@ -65,16 +74,13 @@ async fn a_ready_listener_accepts_immediate_ctrl_c_in_all_modes() -> Result<()> 
         let route = "127.0.0.1:0=http://localhost:1";
         let mut cmd = Command::new(BIN);
         cmd.arg("--store").arg(&root).args([
-            "record",
+            "proxy",
             "--route",
             "openai=127.0.0.1:0=http://[::1]:11434/v1",
         ]);
-        Proxy::launch(&mut cmd).await?.stop().await?;
-        Proxy::start(&dir.path().join("raw"), "http://localhost:1", true)
-            .await?
-            .stop()
-            .await?;
-        Proxy::launch(Command::new(BIN).args(["proxy", "--route", route]))
+        Proxy::launch_routes(&mut cmd, 1).await?.stop().await?;
+        record(&root, &origin, true).await?.stop().await?;
+        Proxy::launch_routes(Command::new(BIN).args(["proxy", "--route", route]), 1)
             .await?
             .stop()
             .await?;
@@ -85,35 +91,49 @@ async fn a_ready_listener_accepts_immediate_ctrl_c_in_all_modes() -> Result<()> 
 
 #[tokio::test]
 async fn store_validation_precedes_binding() -> Result<()> {
-    let dir = tempdir()?;
-    let raw = dir.path().join("raw");
-    let root = dir.path().join("conversation");
-    drop(threadline_store::CaptureStore::open(&raw)?);
-    let writer = threadline_store::ConversationStore::open(&root)?;
-    let occupied = TcpListener::bind("127.0.0.1:0").await?;
-    let route = format!("{}=http://localhost:1", occupied.local_addr()?);
-    let recording_route = format!("openai={route}");
-    let record = ["record", "--route", &recording_route];
-    let reject = |path: &Path, args: &[&str], diagnostic: &str| {
-        let output = cli(path, args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !stderr.contains("Listening on") && !stderr.contains("bind proxy listener"),
-            "{stderr}"
-        );
-        assert_error(output, 1, diagnostic);
-    };
-    reject(&raw, &record, "expected Threadline schema");
-    reject(&root, &record, "another writer holds");
-    writer.close()?;
-    reject(
-        &root,
-        &["proxy", "--route", &route],
-        "expected Threadline schema",
-    );
-    Connection::open(root.join("store.db"))?.execute("UPDATE checkpoint SET state=x'00'", [])?;
-    reject(&root, &record, "invalid checkpoint");
-    Ok(())
+    timeout(Duration::from_secs(10), async {
+        let dir = tempdir()?;
+        let occupied = TcpListener::bind("127.0.0.1:0").await?;
+        let route = format!("openai={}=http://localhost:1", occupied.local_addr()?);
+        let reject = |root: &Path, diagnostic: &str| {
+            let output = cli(root, &["proxy", "--route", &route]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains("Listening on") && !stderr.contains("bind proxy listener"),
+                "{stderr}"
+            );
+            assert_error(output, 1, diagnostic);
+        };
+        let damage = |root: &Path, sql| {
+            Connection::open(root.join("store.db"))?.execute(sql, [])?;
+            anyhow::Ok(())
+        };
+
+        let empty = dir.path().join("empty");
+        let writer = ConversationStore::open(&empty)?;
+        reject(&empty, "another writer holds");
+        writer.close()?;
+        damage(&empty, "UPDATE checkpoint SET state=x'00'")?;
+        reject(&empty, "invalid checkpoint");
+
+        let version = dir.path().join("version");
+        ConversationStore::open(&version)?.close()?;
+        damage(
+            &version,
+            "UPDATE meta SET value='10' WHERE key='schema_version'",
+        )?;
+        reject(&version, "expected Threadline schema");
+
+        let recorded = dir.path().join("recorded");
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = record(&recorded, &origin, false).await?;
+        chat(&proxy, &origin, PROMPT, ANSWER).await?;
+        proxy.stop().await?;
+        damage(&recorded, "UPDATE checkpoint SET state=x'00'")?;
+        reject(&recorded, "invalid conversation checkpoint");
+        anyhow::Ok(())
+    })
+    .await?
 }
 
 async fn begin_drain(proxy: &Proxy) -> Result<()> {
@@ -288,7 +308,7 @@ async fn ctrl_c_closes_both_listeners_before_either_response_finishes() -> Resul
             |row| row.get(0),
         )?;
         assert_eq!(finished, 2);
-        threadline_store::ConversationStore::open(root)?.close()
+        ConversationStore::open(root)?.close()
     })
     .await?
 }

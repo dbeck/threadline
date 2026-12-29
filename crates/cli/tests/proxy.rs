@@ -11,34 +11,6 @@ use tokio_rustls::{TlsAcceptor, rustls};
 
 const BIN: &str = env!("CARGO_BIN_EXE_threadline");
 
-#[tokio::test]
-async fn rejects_an_ineligible_store_before_binding_the_listener() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    drop(threadline_store::Store::open(root.path())?);
-    let occupied = TcpListener::bind("127.0.0.1:0").await?;
-    for listen in ["127.0.0.1:0".parse()?, occupied.local_addr()?] {
-        let output = tokio::time::timeout(
-            Duration::from_secs(5),
-            AsyncCommand::new(BIN)
-                .arg("--store")
-                .arg(root.path())
-                .args(["proxy", "--route", &format!("{listen}=http://localhost:1")])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        assert_eq!(output.status.code(), Some(1));
-        let diagnostic = String::from_utf8(output.stderr)?;
-        assert!(
-            diagnostic.contains("capture requires a new directory"),
-            "{diagnostic}"
-        );
-        assert!(!diagnostic.contains("Listening on"), "{diagnostic}");
-        assert!(!diagnostic.contains("bind proxy listener"), "{diagnostic}");
-    }
-    Ok(())
-}
-
 #[test]
 fn validates_proxy_arguments_without_touching_the_store_or_binding() -> Result<()> {
     let directory = tempfile::tempdir()?;

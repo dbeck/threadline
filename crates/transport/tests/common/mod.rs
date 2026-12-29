@@ -22,9 +22,14 @@ pub async fn start(upstream: SocketAddr) -> Result<Proxy> {
     let addr = listener.local_addr()?;
     let (shutdown, stopped) = oneshot::channel();
     let url = format!("http://{upstream}/base/").parse()?;
-    let task = tokio::spawn(threadline_transport::serve(listener, url, async {
-        let _ = stopped.await;
-    }));
+    let task = tokio::spawn(threadline_transport::serve_with_events(
+        listener,
+        url,
+        async {
+            let _ = stopped.await;
+        },
+        Default::default(),
+    ));
     Ok(Proxy {
         addr,
         shutdown,

@@ -11,9 +11,10 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 ```
 
-## Forward a route
+## Forward requests
 
-Start the proxy with one listener address and one HTTP or HTTPS destination.
+Start the proxy with a listener address and an HTTP or HTTPS destination.
+Repeat `--route` to serve several destinations.
 
 ```sh
 target/debug/threadline proxy --route '127.0.0.1:8787=http://localhost:11434'
@@ -36,11 +37,12 @@ have been sent, the client receives an incomplete response.
 
 ## Record OpenAI-compatible conversations
 
-Give `record` one `--route PROTOCOL=LISTEN=URL` per model server. For example,
-to record two local OpenAI-compatible servers in the same store, run
+Add `--store DIR` to record what the proxy forwards. Each route then needs its
+protocol, as in `--route PROTOCOL=LISTEN=URL`. For example, to record two local
+OpenAI-compatible servers in the same store, run
 
 ```sh
-target/debug/threadline record --store ./conversation \
+target/debug/threadline proxy --store ./conversation \
   --route 'openai=127.0.0.1:8787=http://127.0.0.1:11434' \
   --route 'openai=127.0.0.1:8790=http://127.0.0.1:8000'
 ```
@@ -61,14 +63,12 @@ that share a session identifier can end up in the same conversation. Use
 separate stores to isolate them. The store does not identify which server
 handled a request.
 
-The only supported protocol is `openai`. Everything after the second `=`
-belongs to the destination URL, so a base path such as `/model=x:openai`
-is forwarded intact. Both `proxy` and `proxy --store` take exactly one
-`--route LISTEN=URL`.
+The only supported protocol is `openai`. Without `--store` the prefix is
+optional and has no effect. Everything after the listener's `=` belongs to the
+destination URL, so a base path such as `/model=x:openai` is forwarded intact.
 
 Use an empty or missing directory for the first run. Reuse it to continue
 recording after a restart. Only one writer can open a store at a time.
-Keep a separate directory for raw captures made with `proxy --store`.
 
 After sending a chat request, read the latest work turn in another terminal.
 The same commands work after the recorder stops.
@@ -93,25 +93,37 @@ Pass a step's third field to `step content` or a section's third field to
 `section content`. Quote the reference with single quotes to preserve the
 dollar sign.
 
-By default, `record` stores parsed conversations and exchange metadata.
-Prompts, reasoning, tool arguments and results can contain sensitive data.
-Add `--raw` once to retain transport events and the original bytes of both
-bodies on **every route**, including compressed content and any credentials
-in the body. Restarting without `--raw` leaves earlier raw data intact.
-An interrupted transfer may leave only a prefix. Use the
-[exchange commands](#inspect-raw-exchanges) with `--store ./conversation`
-to inspect exchanges recorded with `--raw`.
+Recording stores parsed conversations and exchange metadata by default.
+Prompts, reasoning, tool arguments and results may contain sensitive
+information. Adding `--raw` also retains the original request and response
+body bytes on every route, including credentials that the parser may
+redact from the conversation.
+
+### Keep the original bytes
+
+Give `--raw` once to retain every transport event and both bodies as they were
+received, including compressed content. Restarting without `--raw` leaves earlier
+raw data intact. An interrupted transfer may leave only a prefix.
+
+The events are in the SQLite `event` table and the body chunks are stored by
+SHA-256. For one exchange, order rows by `event_id` to recover the observation
+order. Use the [exchange commands](#inspect-raw-exchanges) to read them.
 
 ### Other requests and capture issues
 
 The recorder parses Chat Completions POSTs and accepts custom JSON endpoints
-with a top-level `messages` field. Model discovery, embeddings, file uploads
-and token counting leave metadata only unless raw capture is enabled.
-The recorder keeps the connection ID, method, path without query, session
+with a top-level `messages` field. It interprets all traffic as OpenAI, so
+messages in another provider's format can be stored incomplete. Model
+discovery, embeddings, file uploads and token counting leave metadata only
+unless `--raw` is given. The recorder keeps the connection ID, method, path without query, session
 identity, User-Agent, SDK fingerprint and retry count. It also records
 upload completeness, status, streaming flag, response content encoding,
 provider and load-balancer request IDs, provider receive time, byte counts,
-duration and any failure cause. Cookies and authorization headers are excluded.
+duration and any failure cause. Requests on the same client socket share a
+connection ID. The session identity is the first nonempty value from
+`session_id`, `x-client-request-id`, `x-session-affinity` or `x-session-id`,
+in that order, or `prompt_cache_key` from a chat request body. Cookies and
+authorization headers are excluded.
 
 Read `parsed_change.inputs_json` in `change_seq` order in
 `./conversation/store.db` for exchange metadata. The `capture_issue` table
@@ -133,37 +145,14 @@ one `interrupted` issue. If the response outcome was already committed, it
 stands even if the HTTP connection had yet to close. Recovery leaves raw
 chunks as recorded and never reparses them.
 
-## Record raw exchanges
-
-Use a new directory for the first capture. The same directory can be reopened
-to append later exchanges.
-
-```sh
-target/debug/threadline --store ./capture proxy --route '127.0.0.1:8787=http://localhost:11434'
-```
-
-The writer records events in the SQLite `event` table and stores exact body
-chunks by SHA-256, including compressed bytes and any sensitive data in the
-body. For one exchange, order rows by `event_id` to recover observation
-order. A recorded prefix without a terminal event has an unknown outcome.
-Ctrl-C drains the writer before exit. A storage failure stops the proxy.
-
-The request start records a connection ID shared by requests on the same
-client socket. It can also include the User-Agent, SDK fingerprint, retry
-count and the first nonempty session identifier from `session_id`,
-`x-client-request-id`, `x-session-affinity` or `x-session-id`, in that order.
-The response start can include provider and load-balancer request IDs and
-the provider receive time. These identifiers can link requests across
-connections. Query strings, cookies and authorization headers are excluded
-from recorded metadata.
-
 ## Inspect raw exchanges
 
-List the 20 newest exchanges in a raw capture. Use `--limit N` to change
+These commands need a recording made with `--raw`. Exchanges recorded without
+it are not listed. List the 20 newest exchanges, or use `--limit N` to change
 the number of rows. You can run these commands while the proxy is recording.
 
 ```sh
-target/debug/threadline --store ./capture exchange list
+target/debug/threadline --store ./conversation exchange list
 ```
 
 The tab-separated fields are exchange ID, start time in Unix microseconds,
@@ -178,8 +167,8 @@ verified response body, preserving compression and binary data. Use
 `--direction request` for the upload.
 
 ```sh
-target/debug/threadline --store ./capture exchange show --exchange-id 01930000-0000-7000-8000-000000000001
-target/debug/threadline --store ./capture exchange content --exchange-id 01930000-0000-7000-8000-000000000001 --direction response > response.bin
+target/debug/threadline --store ./conversation exchange show --exchange-id 01930000-0000-7000-8000-000000000001
+target/debug/threadline --store ./conversation exchange content --exchange-id 01930000-0000-7000-8000-000000000001 --direction response > response.bin
 ```
 
 Add `--decode` to remove HTTP content encodings from either direction.
@@ -189,7 +178,7 @@ encodings in reverse order, including across repeated headers. Output can
 still be binary.
 
 ```sh
-target/debug/threadline --store ./capture exchange content --exchange-id 01930000-0000-7000-8000-000000000001 --direction response --decode > decoded.bin
+target/debug/threadline --store ./conversation exchange content --exchange-id 01930000-0000-7000-8000-000000000001 --direction response --decode > decoded.bin
 ```
 
 A complete upload remains readable after a failed response. For an incomplete
@@ -207,7 +196,7 @@ To check a completed or copied capture, run the built executable from the
 workspace root with the directory containing `store.db` and `blobs/`.
 
 ```sh
-target/debug/threadline --store ./capture store verify
+target/debug/threadline --store ./conversation store verify
 ```
 
 The command opens the database read-only and checks each indexed file's path,
@@ -226,14 +215,14 @@ one occurrence. Steps with the same timestamp are ordered by step ID, and
 steps with unknown timestamps come last.
 
 ```sh
-target/debug/threadline --store ./capture step list
+target/debug/threadline --store ./conversation step list
 ```
 
 Copy one reference into `step content` to extract its verified bytes. Single
 quotes preserve the dollar sign.
 
 ```sh
-target/debug/threadline --store ./capture step content '$Prose:00000000-044c-7de3-a903-022c8be51523:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+target/debug/threadline --store ./conversation step content '$Prose:00000000-044c-7de3-a903-022c8be51523:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
 ```
 
 The command opens the capture read-only and checks all three fields against
@@ -250,7 +239,7 @@ Pass a reference from `step list` to `turn steps` to see the question, tool
 activity, and other occurrences recorded in the same turn.
 
 ```sh
-target/debug/threadline --store ./capture turn steps --from-step '$Prose:00000000-0000-7000-8000-000000000007:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+target/debug/threadline --store ./conversation turn steps --from-step '$Prose:00000000-0000-7000-8000-000000000007:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
 ```
 
 Each line contains the sequence number, step kind, and content reference,
@@ -259,7 +248,7 @@ Steps appear in sequence order, with ties ordered by step ID and unnumbered
 steps last. To read a tool result, copy its third field into `step content`.
 
 ```sh
-target/debug/threadline --store ./capture step content '$ToolResult:00000000-0000-7000-8000-000000000006:a12b7cb43c9d9134b5bb1b35e9096b66775d9e92e7611d1cc92b02edd6782a87'
+target/debug/threadline --store ./conversation step content '$ToolResult:00000000-0000-7000-8000-000000000006:a12b7cb43c9d9134b5bb1b35e9096b66775d9e92e7611d1cc92b02edd6782a87'
 ```
 
 ## List recorded turns
@@ -268,8 +257,8 @@ List the 20 most recently started turns across sessions. The second command
 selects turns in which the model finished responding to the human's main task.
 
 ```sh
-target/debug/threadline --store ./capture turn list
-target/debug/threadline --store ./capture turn list --kind work --status completed
+target/debug/threadline --store ./conversation turn list
+target/debug/threadline --store ./conversation turn list --kind work --status completed
 ```
 
 Each row gives the full turn ID, owning session ID, sequence number within
@@ -286,8 +275,8 @@ an answer, pass the content reference from its prose row to `step content`.
 For example, the following commands open a listed turn and read its answer.
 
 ```sh
-target/debug/threadline --store ./capture turn steps --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06
-target/debug/threadline --store ./capture step content '$Prose:00000000-0884-7b36-881d-d48af16858ed:a7c9985d46ca5719357525cc365641e45d6882fb66949d4c08989883f8148c8b'
+target/debug/threadline --store ./conversation turn steps --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06
+target/debug/threadline --store ./conversation step content '$Prose:00000000-0884-7b36-881d-d48af16858ed:a7c9985d46ca5719357525cc365641e45d6882fb66949d4c08989883f8148c8b'
 ```
 
 A recorded turn with zero steps succeeds with empty output. An unknown turn ID
@@ -300,8 +289,8 @@ earlier turn. Copy the full turn ID from `turn list` to see those occurrences
 in their recorded order.
 
 ```sh
-target/debug/threadline --store ./capture turn list --kind work --status completed
-target/debug/threadline --store ./capture turn context --turn-id 00000000-044c-702f-a1a9-5b801bd3dd06
+target/debug/threadline --store ./conversation turn list --kind work --status completed
+target/debug/threadline --store ./conversation turn context --turn-id 00000000-044c-702f-a1a9-5b801bd3dd06
 ```
 
 Each line gives the position, step kind, target step reference, and provenance,
@@ -309,7 +298,7 @@ separated by tabs. The provenance `recalled` applies to the entry in the opening
 context. Copy the third field to read the original step's verified bytes.
 
 ```sh
-target/debug/threadline --store ./capture step content '$ToolResult:00000000-044c-7a7d-bb6c-c74924dc0c42:df48d6b24845514f1fcb2584e684ab76350cba1416c45122b728a33348162962'
+target/debug/threadline --store ./conversation step content '$ToolResult:00000000-044c-7a7d-bb6c-c74924dc0c42:df48d6b24845514f1fcb2584e684ab76350cba1416c45122b728a33348162962'
 ```
 
 An opening context with zero entries succeeds with empty output. An unknown
@@ -320,8 +309,8 @@ turn ID or a turn missing its opening context exits with code 1 and a diagnostic
 List a completed work turn, then copy its first field into `--turn-id`.
 
 ```sh
-target/debug/threadline --store ./capture turn list --kind work --status completed --limit 1
-target/debug/threadline --store ./capture turn sections --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06
+target/debug/threadline --store ./conversation turn list --kind work --status completed --limit 1
+target/debug/threadline --store ./conversation turn sections --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06
 ```
 
 Each line gives the position, kind, and content reference of a section attached
@@ -333,7 +322,7 @@ Copy the third field of a content-bearing row into `section content`. Keep the
 reference in single quotes. For example, to extract a recorded system prompt:
 
 ```sh
-target/debug/threadline --store ./capture section content '$SystemPrompt:00000000-0834-76c6-a394-579ae441c25d:8ae405a9bdad982aabc22f31d4700a6ae14f0dc5a3336b621027b15ebef7e833'
+target/debug/threadline --store ./conversation section content '$SystemPrompt:00000000-0834-76c6-a394-579ae441c25d:8ae405a9bdad982aabc22f31d4700a6ae14f0dc5a3336b621027b15ebef7e833'
 ```
 
 The command writes the verified bytes exactly as stored, including any final

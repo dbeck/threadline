@@ -51,12 +51,9 @@ impl Forwarder {
     pub(super) async fn forward(
         &self,
         request: Request<Incoming>,
-        events: Option<&ConnectionEvents>,
+        events: &ConnectionEvents,
     ) -> Result<ProxyResponse, Infallible> {
-        let exchange = match events {
-            Some(events) => events.start(&request).await,
-            None => None,
-        };
+        let exchange = events.start(&request).await;
         let reject = |status, cause| {
             if let Some(exchange) = &exchange {
                 exchange.fail(cause, Some(status));

@@ -284,27 +284,26 @@ async fn malformed_bodies_leave_issues_and_recording_continues() -> Result<()> {
 }
 
 #[tokio::test]
-async fn recording_and_raw_proxy_preserve_literal_destination_paths() -> Result<()> {
+async fn both_modes_preserve_literal_destination_paths() -> Result<()> {
     timeout(Duration::from_secs(8), async {
         let dir = tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", origin.local_addr()?);
         let paths = ["/model=x:openai", "/a=b/c=d:raw"];
-        let mut cmd = Command::new(BIN);
-        cmd.arg("--store")
-            .arg(dir.path().join("conversation"))
-            .arg("record");
-        for path in paths {
-            cmd.arg("--route")
-                .arg(format!("openai=127.0.0.1:0={base}{path}"));
-        }
-        let recorder = Proxy::launch_routes(&mut cmd, paths.len()).await?;
-        for (address, path) in recorder.addresses.iter().zip(paths) {
-            let raw =
-                Proxy::start(&dir.path().join("raw"), &format!("{base}{path}"), false).await?;
-            for listener in [*address, raw.addresses[0]] {
+        for (recording, protocol) in [(false, ""), (false, "openai="), (true, "openai=")] {
+            let mut cmd = Command::new(BIN);
+            cmd.arg("proxy");
+            if recording {
+                cmd.arg("--store").arg(dir.path().join("conversation"));
+            }
+            for path in paths {
+                cmd.arg("--route")
+                    .arg(format!("{protocol}127.0.0.1:0={base}{path}"));
+            }
+            let proxy = Proxy::launch_routes(&mut cmd, paths.len()).await?;
+            for (address, path) in proxy.addresses.iter().zip(paths) {
                 let client = request_at(
-                    listener,
+                    *address,
                     b"GET /models?q=1 HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
                 )
                 .await?;
@@ -316,9 +315,9 @@ async fn recording_and_raw_proxy_preserve_literal_destination_paths() -> Result<
                 );
                 reply((client, upstream.into_inner()), b"[]").await?;
             }
-            raw.stop().await?;
+            proxy.stop().await?;
         }
-        recorder.stop().await
+        anyhow::Ok(())
     })
     .await?
 }
