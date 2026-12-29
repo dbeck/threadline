@@ -17,7 +17,7 @@ impl Route {
     pub(super) fn parse(value: &str) -> Result<Self> {
         let (listen, upstream) = value
             .split_once('=')
-            .context("expected --route <listen-address>=<upstream-url>")?;
+            .context("expected '=' between the listener address and destination URL")?;
         let listen: Authority = listen
             .parse()
             .map_err(|_| anyhow!("invalid listener address"))?;

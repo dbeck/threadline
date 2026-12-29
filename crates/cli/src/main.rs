@@ -32,7 +32,8 @@ enum Command {
 enum CaptureCommand {
     /// Forward requests and record conversations. Requires --store <DIR>.
     Record {
-        #[arg(long, value_name = "LISTEN=URL:openai")]
+        /// Use openai for the protocol, for example openai=127.0.0.1:8787=http://localhost:11434.
+        #[arg(long, value_name = "PROTOCOL=LISTEN=URL")]
         route: String,
         /// Retain transport events and original body bytes, including sensitive data.
         #[arg(long)]
@@ -108,12 +109,12 @@ enum TurnCommand {
 fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCode> {
     match command {
         CaptureCommand::Record { route, raw } => {
-            let route = route.strip_suffix(":openai").unwrap_or_else(|| {
+            let Some(("openai", route)) = route.split_once('=') else {
                 usage_error(
                     ErrorKind::ValueValidation,
-                    "record requires --route <LISTEN=URL:openai>",
+                    "record requires --route <PROTOCOL=LISTEN=URL> with protocol openai",
                 )
-            });
+            };
             proxy::record(parse_route(route), store, raw)?
         }
         CaptureCommand::Exchange(command) => exchange::run(&store, command)?,

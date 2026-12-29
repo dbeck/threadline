@@ -34,20 +34,21 @@ finish. A refused upstream connection returns 502 and a connection attempt
 that exceeds 10 seconds returns 504. If the upstream body fails after headers
 have been sent, the client receives an incomplete response.
 
-## Record an OpenAI conversation
+## Record OpenAI-compatible conversations
 
 Start a listener and point your Chat Completions client at
 `http://127.0.0.1:8787`. The destination below is a local model server.
 
 ```sh
 target/debug/threadline record --store ./conversation \
-  --route '127.0.0.1:8787=http://localhost:11434:openai'
+  --route 'openai=127.0.0.1:8787=http://localhost:11434'
 ```
 
-`record` takes one route. Append the required `:openai` suffix after the
-destination URL, including any base path. For example, a destination of
-`http://localhost:11434/api` becomes `http://localhost:11434/api:openai`.
-The recorder removes the suffix before forwarding.
+`record` takes one route in the form `PROTOCOL=LISTEN=URL`. The only supported
+protocol is `openai`. The listener can serve multiple conversations.
+Everything after the second `=` belongs to the destination URL, so a base
+path such as `/model=x:openai` is forwarded intact. Both `proxy` and
+`proxy --store` take `LISTEN=URL`.
 
 Use an empty or missing directory for the first run. Reuse it to continue
 recording after a restart. Only one writer can open a store at a time.

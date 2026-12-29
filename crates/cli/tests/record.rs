@@ -31,7 +31,7 @@ async fn record(root: &Path, origin: &TcpListener, raw: bool) -> Result<Proxy> {
     let mut cmd = Command::new(BIN);
     cmd.arg("record").arg("--store").arg(root).args([
         "--route",
-        &format!("127.0.0.1:0=http://{}:openai", origin.local_addr()?),
+        &format!("openai=127.0.0.1:0=http://{}", origin.local_addr()?),
     ]);
     if raw {
         cmd.arg("--raw");
@@ -276,31 +276,31 @@ async fn malformed_bodies_leave_issues_and_recording_continues() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_the_final_protocol_suffix_is_removed_from_the_destination() -> Result<()> {
+async fn record_preserves_equals_signs_and_protocol_names_in_the_destination_path() -> Result<()> {
     timeout(Duration::from_secs(5), async {
         let dir = tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
-        let route = format!(
-            "127.0.0.1:0=http://{}/model=x:raw:openai",
-            origin.local_addr()?
-        );
-        let mut cmd = Command::new(BIN);
-        cmd.arg("record")
-            .arg("--store")
-            .arg(dir.path())
-            .args(["--route", &route]);
-        let proxy = Proxy::launch(&mut cmd).await?;
-        let client = proxy
-            .request(b"GET /models?q=1 HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
-            .await?;
-        let mut upstream = BufReader::new(origin.accept().await?.0);
-        assert!(
-            headers(&mut upstream)
-                .await?
-                .starts_with("GET /model=x:raw/models?q=1 HTTP/1.1\r\n")
-        );
-        reply((client, upstream.into_inner()), b"[]").await?;
-        proxy.stop().await
+        for path in ["/model=x:openai", "/a=b/c=d:raw"] {
+            let route = format!("openai=127.0.0.1:0=http://{}{path}", origin.local_addr()?);
+            let mut cmd = Command::new(BIN);
+            cmd.arg("record")
+                .arg("--store")
+                .arg(dir.path())
+                .args(["--route", &route]);
+            let proxy = Proxy::launch(&mut cmd).await?;
+            let client = proxy
+                .request(b"GET /models?q=1 HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut upstream = BufReader::new(origin.accept().await?.0);
+            let head = headers(&mut upstream).await?;
+            assert!(
+                head.starts_with(&format!("GET {path}/models?q=1 HTTP/1.1\r\n")),
+                "{head}"
+            );
+            reply((client, upstream.into_inner()), b"[]").await?;
+            proxy.stop().await?;
+        }
+        anyhow::Ok(())
     })
     .await?
 }

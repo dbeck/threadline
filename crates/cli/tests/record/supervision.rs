@@ -8,26 +8,40 @@ async fn usage_errors_leave_the_store_and_listener_untouched() -> Result<()> {
     let root = dir.path().join("absent");
     let occupied = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("{}=http://localhost:1", occupied.local_addr()?);
-    let route = format!("{base}:openai");
+    let route = format!("openai={base}");
     let args = ["record", "--route", &route];
     let missing = Command::new(BIN).args(args).output().await?;
     assert_error(missing, 2, "--store");
     for invalid in [
         &base,
-        &format!("{base}/v1:auto"),
-        &format!("{base}:raw"),
-        &format!("{base}:unknown"),
+        &format!("={base}"),
+        &format!("auto={base}"),
+        &format!("raw={base}"),
+        &format!("unknown={base}"),
+        &format!("{base}:openai"),
     ] {
         assert_error(
             cli(&root, &["record", "--route", invalid]),
             2,
-            "LISTEN=URL:openai",
+            "PROTOCOL=LISTEN=URL",
         );
         assert!(!root.exists());
     }
+    assert_error(
+        cli(&root, &["record", "--route", "openai=127.0.0.1:0"]),
+        2,
+        "expected '=' between the listener address and destination URL",
+    );
+    assert!(!root.exists());
     for options in [
         vec!["record"],
-        vec!["record", "--route", "invalid:openai"],
+        vec!["record", "--route", "openai==http://localhost:1"],
+        vec!["record", "--route", "openai=127.0.0.1:0="],
+        vec![
+            "record",
+            "--route",
+            "openai=127.0.0.1:0=http://localhost:bad",
+        ],
         vec!["record", "--route", &route, "--protocol", "openai"],
         vec!["record", "--route", &route, "--route", &route],
     ] {
@@ -48,9 +62,11 @@ async fn a_ready_listener_accepts_immediate_ctrl_c_in_all_modes() -> Result<()> 
         assert!(root.join("store.db").is_file());
         let route = "127.0.0.1:0=http://localhost:1";
         let mut cmd = Command::new(BIN);
-        cmd.arg("--store")
-            .arg(&root)
-            .args(["record", "--route", &format!("{route}:openai")]);
+        cmd.arg("--store").arg(&root).args([
+            "record",
+            "--route",
+            "openai=127.0.0.1:0=http://[::1]:11434/v1",
+        ]);
         Proxy::launch(&mut cmd).await?.stop().await?;
         Proxy::start(&dir.path().join("raw"), "http://localhost:1", true)
             .await?
@@ -74,7 +90,7 @@ async fn store_validation_precedes_binding() -> Result<()> {
     let writer = threadline_store::ConversationStore::open(&root)?;
     let occupied = TcpListener::bind("127.0.0.1:0").await?;
     let route = format!("{}=http://localhost:1", occupied.local_addr()?);
-    let recording_route = format!("{route}:openai");
+    let recording_route = format!("openai={route}");
     let record = ["record", "--route", &recording_route];
     let reject = |path: &Path, args: &[&str], diagnostic: &str| {
         let output = cli(path, args);
