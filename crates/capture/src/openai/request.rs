@@ -4,7 +4,8 @@ use threadline_store::conversation::{HarnessIdentity, ParsedCapture, Request, Re
 
 use super::call::ToolCallDraft;
 use crate::fields::{Fields, sanitize_request, store_extras, store_fields, store_tools};
-use crate::message::{join_text, text_message};
+use crate::message::{join_text, prose_runs, text_message};
+use crate::text::InlineSplitter;
 
 #[derive(Deserialize)]
 struct OpenAiRequest {
@@ -83,7 +84,12 @@ fn message(capture: &mut ParsedCapture, mut message: OpenAiMessage) -> Option<Re
         None if assistant && !calls.is_empty() => (String::new(), true),
         None => return None,
     };
+    let runs =
+        (assistant && plain).then(|| prose_runs(capture, InlineSplitter::default().runs(&content)));
     let mut result = text_message(capture, message.role, content, plain, message.fields);
+    if let Some(runs) = runs {
+        result.runs = runs;
+    }
     result.tool_call_id = message.tool_call_id;
     for (ordinal, draft) in calls.into_iter().enumerate() {
         let index = draft.index(ordinal);

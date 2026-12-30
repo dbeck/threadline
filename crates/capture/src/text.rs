@@ -1,5 +1,3 @@
-use threadline_store::canonical::canonical;
-
 const CLAUDE_CODE_COMPACTION_OPENING: &str = "CRITICAL: Respond with TEXT ONLY";
 const CLAUDE_CODE_COMPACTION: &str =
     "Your task is to create a detailed summary of the conversation so far";
@@ -100,7 +98,6 @@ pub(super) fn runs(content: &str) -> Vec<(bool, &str)> {
     if !rest.is_empty() {
         runs.push((false, rest));
     }
-    runs.retain(|(_, run)| !canonical(run).is_empty());
     runs
 }
 
@@ -176,9 +173,11 @@ impl InlineSplitter {
             if self.code_ticks.is_none() && rest.starts_with('<') {
                 let tag = if rest.starts_with("<think>") {
                     "<think>"
-                } else if rest.starts_with("</think>") {
+                } else if self.in_think && rest.starts_with("</think>") {
                     "</think>"
-                } else if "<think>".starts_with(rest) || "</think>".starts_with(rest) {
+                } else if "<think>".starts_with(rest)
+                    || (self.in_think && "</think>".starts_with(rest))
+                {
                     break;
                 } else {
                     pos += 1;
@@ -199,5 +198,20 @@ impl InlineSplitter {
         }
         self.pending.push_str(&buffer[pos..]);
         pieces
+    }
+
+    /// Splits a whole text like the same text received in pieces.
+    pub fn runs(mut self, text: &str) -> Vec<(bool, String)> {
+        let mut pieces = self.split(text);
+        pieces.extend(self.take_pending());
+        let mut runs: Vec<(bool, String)> = Vec::new();
+        for (kind, piece) in pieces {
+            let inline = kind == "InlineThinking";
+            match runs.last_mut() {
+                Some((open, run)) if *open == inline => run.push_str(&piece),
+                _ => runs.push((inline, piece)),
+            }
+        }
+        runs
     }
 }

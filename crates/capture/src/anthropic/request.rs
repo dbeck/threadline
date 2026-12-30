@@ -11,7 +11,7 @@ use super::content::{
     BlockContent, ContentBlock, block_text, is_blank, take_cache_control, take_string,
 };
 use crate::fields::{Fields, sanitize_request, store_fields, store_tools};
-use crate::message::{join_text, tagged_blocks, text_message};
+use crate::message::{join_text, prose_runs, tagged_blocks, text_message};
 use crate::text;
 
 #[derive(Deserialize)]
@@ -125,14 +125,11 @@ fn split_message(
         }
         ("user", Content::Blocks(blocks)) => user_messages(capture, blocks, messages)?,
         ("assistant", Content::Text(text)) => {
-            if !text::runs(&text).is_empty() {
-                messages.push(text_message(
-                    capture,
-                    role.into(),
-                    text,
-                    true,
-                    Fields::new(),
-                ));
+            let runs = prose_runs(capture, text::runs(&text));
+            if !runs.is_empty() {
+                let mut message = text_message(capture, role.into(), text, true, Fields::new());
+                message.runs = runs;
+                messages.push(message);
             }
         }
         ("assistant", Content::Blocks(blocks)) => {

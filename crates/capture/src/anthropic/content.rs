@@ -4,6 +4,7 @@ use threadline_store::conversation::{Call, ParsedCapture, Section};
 
 use crate::fields::{Fields, store_fields};
 use crate::message::{prose_runs, store_call};
+use crate::text;
 
 /// A complete content block. Responses and the requests that replay them must
 /// store it identically, because history is matched by content hash.
@@ -50,7 +51,7 @@ impl ContentBlock {
         match self.provider_type.as_str() {
             "text" => {
                 let text = take_string(&mut self.fields, "text")?;
-                let runs = prose_runs(capture, &text);
+                let runs = prose_runs(capture, text::runs(&text));
                 if runs.is_empty() {
                     return Some(vec![]);
                 }

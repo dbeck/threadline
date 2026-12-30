@@ -15,7 +15,6 @@ pub(super) fn text_message(
     fields: Fields,
 ) -> RequestMessage {
     let tool = matches!(role.as_str(), "tool" | "function");
-    let assistant = role == "assistant";
     let (stored, prose) = if plain && !tool {
         (canonical(&content), Some(content))
     } else {
@@ -35,9 +34,7 @@ pub(super) fn text_message(
         }
         result.blocks = tagged_blocks(capture, text);
     }
-    if let Some(text) = prose.filter(|text| assistant && text.contains("<think>")) {
-        result.runs = prose_runs(capture, &text);
-    } else if tool || result.bytes > 0 {
+    if tool || result.bytes > 0 {
         result.runs.push(Run {
             content_hash: result.content_hash.clone(),
             bytes: result.bytes,
@@ -62,17 +59,20 @@ pub(super) fn tagged_blocks(capture: &mut ParsedCapture, text: &str) -> Vec<Bloc
         .collect()
 }
 
-pub(super) fn prose_runs(capture: &mut ParsedCapture, text: &str) -> Vec<Run> {
-    text::runs(text)
-        .into_iter()
-        .map(|(inline, run)| {
-            let run = canonical(run);
-            Run {
+/// Leaves out runs without content.
+pub(super) fn prose_runs<T: AsRef<str>>(
+    capture: &mut ParsedCapture,
+    runs: Vec<(bool, T)>,
+) -> Vec<Run> {
+    runs.into_iter()
+        .filter_map(|(inline, run)| {
+            let run = canonical(run.as_ref());
+            (!run.is_empty()).then(|| Run {
                 inline,
                 bytes: run.len() as i64,
                 content_hash: capture.add_content("text", run),
                 ..Default::default()
-            }
+            })
         })
         .collect()
 }

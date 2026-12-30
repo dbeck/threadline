@@ -1,6 +1,8 @@
 mod common;
 #[path = "../../../tests/encoding.rs"]
 mod encoding;
+#[path = "openai/inline_thinking.rs"]
+mod inline_thinking;
 #[path = "openai/response.rs"]
 mod response;
 
