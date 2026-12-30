@@ -328,6 +328,11 @@ impl RequestMessage {
                 .any(|block| block.kind == section::SUMMARY)
     }
 
+    // Its extra fields are stored, but it has nothing that could match a history.
+    fn is_empty_answer(&self) -> bool {
+        self.role == "assistant" && self.runs.is_empty() && self.calls.is_empty()
+    }
+
     fn step_kind(&self) -> &'static str {
         match self.role.as_str() {
             "tool" | "function" => kind::TOOL_RESULT,
@@ -413,7 +418,7 @@ impl Request {
     fn conversation(&self) -> impl Iterator<Item = &RequestMessage> {
         self.messages
             .iter()
-            .filter(|message| message.role != "system")
+            .filter(|message| message.role != "system" && !message.is_empty_answer())
     }
 
     fn systems(&self) -> impl Iterator<Item = &RequestMessage> {

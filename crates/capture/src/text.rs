@@ -1,3 +1,5 @@
+use threadline_store::canonical::canonical;
+
 const CLAUDE_CODE_COMPACTION_OPENING: &str = "CRITICAL: Respond with TEXT ONLY";
 const CLAUDE_CODE_COMPACTION: &str =
     "Your task is to create a detailed summary of the conversation so far";
@@ -98,6 +100,7 @@ pub(super) fn runs(content: &str) -> Vec<(bool, &str)> {
     if !rest.is_empty() {
         runs.push((false, rest));
     }
+    runs.retain(|(_, run)| !canonical(run).is_empty());
     runs
 }
 

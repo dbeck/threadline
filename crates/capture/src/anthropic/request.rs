@@ -125,7 +125,7 @@ fn split_message(
         }
         ("user", Content::Blocks(blocks)) => user_messages(capture, blocks, messages)?,
         ("assistant", Content::Text(text)) => {
-            if !is_blank(&text) && !text::runs(&text).is_empty() {
+            if !text::runs(&text).is_empty() {
                 messages.push(text_message(
                     capture,
                     role.into(),

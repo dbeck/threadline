@@ -259,6 +259,166 @@ fn markers_apply_only_to_plain_text_and_opaque_parts_keep_their_bytes() -> Resul
     Ok(())
 }
 
+/// Sends three prompts, each with the history before it, and returns the steps.
+fn growing_history(first: &Value, replayed: &Value) -> Result<Vec<String>> {
+    let history = [
+        json!({"role":"user","content":"one"}),
+        json!({"role":"assistant","content":replayed}),
+        json!({"role":"user","content":"two"}),
+        json!({"role":"assistant","content":"answer"}),
+        json!({"role":"user","content":"three"}),
+    ];
+    let (dir, mut writer, db) = store()?;
+    for (index, (length, message)) in [
+        (1, json!({"reasoning":"hidden","content":first})),
+        (3, json!({"content":"answer"})),
+        (5, json!({"content":"last"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = Uuid::from_u128(A.as_u128() + 16 + index as u128);
+        let body = json!({"messages":history[..length]}).to_string();
+        let reply = json!({"choices":[{"finish_reason":"stop","message":message}]}).to_string();
+        let events = Reply::json(reply.as_bytes()).events(id, body.as_bytes());
+        send(&mut writer, false, events)?;
+    }
+    writer.close()?;
+    assert_eq!(count(&db, "session"), 1, "{first} {replayed}");
+    assert_eq!(count(&db, "turn WHERE status='completed'"), 3);
+    assert_eq!(count(&db, "step WHERE bytes=0"), 0);
+    assert_eq!(count(&db, "capture_issue"), 0);
+    assert!(verify(dir.path())?.problems.is_empty());
+    let mut steps =
+        db.prepare("SELECT kind FROM step WHERE kind != 'UserContext' ORDER BY rowid")?;
+    let steps = steps.query_map([], |row| row.get(0))?;
+    Ok(steps.collect::<rusqlite::Result<_>>()?)
+}
+
+#[test]
+fn empty_answers_leave_no_steps_and_do_not_stop_matching() -> Result<()> {
+    let tags = json!("<think></think>");
+    let part = json!({"type":"text","text":"<think></think>"});
+    let spaced = json!("<think>\n\n</think>\n\n");
+    for (first, replayed) in [
+        (&tags, &tags),
+        (&tags, &json!("<think></think>\n")),
+        (&tags, &json!("<think>\n</think>")),
+        (&tags, &json!(" <think></think> <think></think> ")),
+        (&tags, &json!([part, part])),
+        (&tags, &json!("")),
+        (&json!(" \n"), &json!(" \n")),
+        (&spaced, &spaced),
+    ] {
+        assert_eq!(
+            growing_history(first, replayed)?,
+            [
+                "UserMessage",
+                "Thinking",
+                "UserMessage",
+                "Prose",
+                "UserMessage",
+                "Prose"
+            ],
+            "{first} {replayed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answer_matches_without_its_empty_thinking() -> Result<()> {
+    let answer = json!("<think>\n\n</think>\n\nhello");
+    for replayed in [&answer, &json!("\n\nhello")] {
+        assert_eq!(
+            growing_history(&answer, replayed)?,
+            [
+                "UserMessage",
+                "Thinking",
+                "Prose",
+                "UserMessage",
+                "Prose",
+                "UserMessage",
+                "Prose"
+            ],
+            "{replayed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_answers_keep_their_extra_fields() -> Result<()> {
+    let (dir, mut writer, db) = store()?;
+    let body = json!({"messages":[
+        {"role":"user","content":"one"},
+        {"role":"assistant","content":"","refusal":"no","reasoning_content":"why"},
+        {"role":"assistant","content":[{"type":"text","text":"<think></think>","vendor":{"v":1}}]},
+        {"role":"user","content":"two"}
+    ]})
+    .to_string();
+    let reply = json!({"choices":[{"finish_reason":"stop","message":{
+        "reasoning":"hidden","content":""
+    }}]})
+    .to_string();
+    send(
+        &mut writer,
+        false,
+        Reply::json(reply.as_bytes()).events(A, body.as_bytes()),
+    )?;
+    let extra = |hash: &Option<String>| -> Value {
+        serde_json::from_str(&blob(&dir, &db, hash.as_ref().unwrap())).unwrap()
+    };
+    let messages = request(&db, 2).messages;
+    assert_eq!(
+        extra(&messages[1].extra_hash),
+        json!({"refusal":"no","reasoning_content":"why"})
+    );
+    assert_eq!(
+        extra(&messages[2].extra_hash),
+        json!({"content":[{"vendor":{"v":1}}]})
+    );
+    assert_eq!(count(&db, "step WHERE kind='UserMessage'"), 2);
+    assert_eq!(
+        count(&db, "step WHERE kind IN ('Prose','InlineThinking')"),
+        0
+    );
+
+    let blank = br#"data: {"choices":[{"delta":{"content":"\n","style":1}}]}
+
+data: {"choices":[{"delta":{"content":"\n","style":2,"tool_calls":[
+data: {"id":"c1","function":{"name":"read","arguments":"{}"}}]}}]}
+
+data: [DONE]
+
+"#;
+    send(
+        &mut writer,
+        false,
+        Reply::sse(blank).events(B, body.as_bytes()),
+    )?;
+    let Some(ParsedEvent::ResponseComplete {
+        extra_hash,
+        sections,
+        ..
+    }) = recorded(&db, B)
+        .into_iter()
+        .find(|event| matches!(event, ParsedEvent::ResponseComplete { .. }))
+    else {
+        panic!()
+    };
+    let kinds: Vec<_> = sections.iter().map(|section| &section.kind).collect();
+    assert_eq!(kinds, ["ToolCall"]);
+    assert_eq!(
+        extra(&extra_hash),
+        json!([
+            {"choices":[{"message":{"style":1}}]},
+            {"choices":[{"message":{"style":2}}]}
+        ])
+    );
+    writer.close()
+}
+
 #[test]
 fn invalid_uploads_keep_one_bounded_issue_and_no_partial_content() -> Result<()> {
     let mut truncated = encoding::encode(

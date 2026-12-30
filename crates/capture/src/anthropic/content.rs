@@ -50,9 +50,6 @@ impl ContentBlock {
         match self.provider_type.as_str() {
             "text" => {
                 let text = take_string(&mut self.fields, "text")?;
-                if is_blank(&text) {
-                    return Some(vec![]);
-                }
                 let runs = prose_runs(capture, &text);
                 if runs.is_empty() {
                     return Some(vec![]);

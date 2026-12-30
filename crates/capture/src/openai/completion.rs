@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use threadline_store::canonical::canonical;
 use threadline_store::conversation::{ParsedCapture, ParsedEvent, Section, Usage};
 
@@ -129,17 +129,25 @@ impl completion::Completion for Completion {
         self.flush_inline();
         let sections = std::mem::take(&mut self.items)
             .into_iter()
-            .map(|item| match item {
-                Item::Call(section) => section,
+            .filter_map(|item| match item {
+                Item::Call(section) => Some(section),
                 Item::Text { kind, text, extra } => {
                     let text = canonical(&text);
-                    Section {
+                    if text.is_empty() {
+                        for fields in extra {
+                            let choices = json!([{"message":fields}]);
+                            let frame = Fields::from_iter([("choices".into(), choices)]);
+                            self.fields.extra.push(frame);
+                        }
+                        return None;
+                    }
+                    Some(Section {
                         kind: kind.into(),
                         bytes: text.len() as i64,
                         content_hash: capture.add_content("section", text),
                         extra_hash: store_extras(capture, extra),
                         ..Default::default()
-                    }
+                    })
                 }
                 Item::Draft(..) => unreachable!("calls must precede response sections"),
             })

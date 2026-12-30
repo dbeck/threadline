@@ -711,6 +711,7 @@ fn text_without_content_leaves_no_steps_and_does_not_stop_matching() -> Result<(
     for empty in [
         json!("<think></think>"),
         json!(" \n"),
+        json!("<think>\n\n</think>\n\n"),
         json!([{"type":"text","text":"<think></think>","citations":[]}]),
         json!([{"type":"text","text":"<think></think>","cache_control":marker}]),
         json!([{"type":"text","text":" \n","cache_control":marker}]),
