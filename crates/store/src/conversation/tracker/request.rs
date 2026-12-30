@@ -264,6 +264,17 @@ impl ConversationTracker {
                 if first_step.is_none() {
                     first_step = Some(step_id.clone());
                 }
+                if run_kind == kind::PROVIDER_TOOL_CALL
+                    && let Some(provider_id) = &run.provider_id
+                {
+                    self.register_call(
+                        protocol,
+                        &session_id,
+                        provider_id,
+                        &step_id,
+                        &run.content_hash,
+                    );
+                }
 
                 if run_kind == kind::USER_MESSAGE
                     && let Some(turn) = self.turns.get_mut(&turn_id)

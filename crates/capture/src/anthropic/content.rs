@@ -11,6 +11,7 @@ pub(super) struct ContentBlock {
     index: i64,
     provider_type: String,
     fields: Fields,
+    extra: Fields,
 }
 
 pub(super) enum BlockContent {
@@ -25,7 +26,16 @@ impl ContentBlock {
             index: index as i64,
             provider_type,
             fields,
+            extra: Fields::new(),
         })
+    }
+
+    /// Keeps deltas of unknown types beside the content, out of its hash.
+    pub fn with_unknown(mut self, deltas: Vec<Value>) -> Self {
+        if !deltas.is_empty() {
+            self.extra.insert("deltas".into(), Value::Array(deltas));
+        }
+        self
     }
 
     pub fn text(&self) -> Option<&str> {
@@ -47,6 +57,7 @@ impl ContentBlock {
                 if runs.is_empty() {
                     return Some(vec![]);
                 }
+                self.fields.append(&mut self.extra);
                 let mut extra_hash = store_fields(capture, "extra", self.fields);
                 let sections = runs.into_iter().map(|run| {
                     BlockContent::Section(Section {
@@ -87,6 +98,7 @@ impl ContentBlock {
                 };
                 let kind = Some(self.provider_type);
                 let mut call = store_call(capture, id, name, &input, kind, self.index)?;
+                self.fields.append(&mut self.extra);
                 call.extra_hash = store_fields(capture, "extra", self.fields);
                 Some(vec![BlockContent::Call(call)])
             }
@@ -109,11 +121,12 @@ impl ContentBlock {
     }
 
     fn section(
-        self,
+        mut self,
         capture: &mut ParsedCapture,
         kind: &str,
         content: String,
     ) -> Vec<BlockContent> {
+        self.fields.append(&mut self.extra);
         vec![BlockContent::Section(Section {
             kind: kind.into(),
             bytes: content.len() as i64,
@@ -154,6 +167,11 @@ pub(super) fn take_string(fields: &mut Fields, name: &str) -> Option<String> {
 
 fn opaque_block(signature: &str) -> String {
     json!({"type": "thinking", "thinking": "", "signature": signature}).to_string()
+}
+
+/// Whether a block of this type calls a tool of the client or the provider.
+pub(super) fn is_call(provider_type: &str) -> bool {
+    provider_type == "tool_use" || provider_kind(provider_type) == "ProviderToolCall"
 }
 
 fn provider_kind(provider_type: &str) -> &'static str {

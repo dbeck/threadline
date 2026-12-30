@@ -1,11 +1,12 @@
 use std::process::Command;
-use std::time::Duration;
 
 use super::*;
 use compaction::{ANSWER, carrying, compaction};
 use tools::{invoke, result};
 
 mod lifetime;
+#[path = "../../../../../../tests/process.rs"]
+mod process;
 
 type Table = Vec<Vec<rusqlite::types::Value>>;
 
@@ -225,7 +226,8 @@ fn worker(root: &Path) -> Result<()> {
 }
 
 fn kill_after_commit(root: &Path, name: &str, stop: usize, save_at: usize) -> Result<()> {
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut worker = Command::new(std::env::current_exe()?);
+    worker
         .args([
             "--exact",
             "conversation::tests::attribution::restart::hard_restart_matches_uninterrupted_writer",
@@ -233,24 +235,8 @@ fn kill_after_commit(root: &Path, name: &str, stop: usize, save_at: usize) -> Re
         .env("THREADLINE_WORKER_ROOT", root)
         .env("THREADLINE_SCENARIO", name)
         .env("THREADLINE_STOP", stop.to_string())
-        .env("THREADLINE_SAVE_AT", save_at.to_string())
-        .stdout(std::process::Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !root.join("committed").exists() {
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!("worker exited before commit: {status}");
-        }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            anyhow::bail!("timed out waiting for commit");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    child.kill()?;
-    child.wait()?;
-    Ok(())
+        .env("THREADLINE_SAVE_AT", save_at.to_string());
+    process::kill_after(&mut worker, &root.join("committed"))
 }
 
 #[test]

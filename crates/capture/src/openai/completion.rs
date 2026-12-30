@@ -4,7 +4,9 @@ use threadline_store::canonical::canonical;
 use threadline_store::conversation::{ParsedCapture, ParsedEvent, Section, Usage};
 
 use super::call::ToolCallDraft;
+use crate::completion::{self, CompletionFields};
 use crate::fields::{Fields, count, detail, store_extras};
+use crate::message::{INCOMPLETE_CALL, call_section};
 use crate::text::InlineSplitter;
 
 #[derive(Deserialize)]
@@ -55,21 +57,134 @@ enum Item {
 pub(crate) struct Completion {
     items: Vec<Item>,
     inline: InlineSplitter,
-    pub id: Option<String>,
-    pub created: Option<i64>,
-    pub model: Option<String>,
-    pub finish_reason: Option<String>,
-    pub provider_error: bool,
-    usage: Vec<Fields>,
-    extra: Vec<Fields>,
+    fields: CompletionFields,
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
     value.filter(|s| !s.is_empty())
 }
 
+impl completion::Completion for Completion {
+    fn parse(
+        &mut self,
+        data: &[u8],
+        streaming: bool,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+    ) -> Result<(), &'static str> {
+        if self.fields.provider_error {
+            return Ok(());
+        }
+        // Resolve any repeats after the first finish with the final sections.
+        let awaiting_finish = self.fields.finish_reason.is_none();
+        self.collect(data, streaming)?;
+        if streaming && awaiting_finish && self.fields.finish_reason.is_some() {
+            self.finish(capture, ts_us)?;
+        }
+        Ok(())
+    }
+
+    // A call occupies the position of its first fragment, even when other
+    // calls and prose arrive before its final argument.
+    fn finish(&mut self, capture: &mut ParsedCapture, ts_us: i64) -> Result<(), &'static str> {
+        if !self
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Draft(..)))
+        {
+            return Ok(());
+        }
+        let mut valid = true;
+        let mut ordered = Vec::new();
+        for item in std::mem::take(&mut self.items) {
+            let Item::Draft(index, draft) = item else {
+                ordered.push(item);
+                continue;
+            };
+            if draft.incomplete_arguments() {
+                valid = false;
+                continue;
+            }
+            let Some((mut call, extra)) = draft.store(capture, index) else {
+                valid = false;
+                continue;
+            };
+            if ordered.iter().any(|item| {
+                matches!(item, Item::Call(section)
+                if section.provider_index == Some(index)
+                   && section.provider_id.as_ref() == Some(&call.provider_id)
+                   && section.content_hash == call.content_hash)
+            }) {
+                continue;
+            }
+            call.extra_hash = store_extras(capture, extra);
+            ordered.push(Item::Call(call_section(&call)));
+            capture.inputs.push(ParsedEvent::ToolCall { ts_us, call });
+        }
+        self.items = ordered;
+        valid.then_some(()).ok_or(INCOMPLETE_CALL)
+    }
+
+    fn sections(&mut self, capture: &mut ParsedCapture) -> Option<Vec<Section>> {
+        self.flush_inline();
+        let sections = std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|item| match item {
+                Item::Call(section) => section,
+                Item::Text { kind, text, extra } => {
+                    let text = canonical(&text);
+                    Section {
+                        kind: kind.into(),
+                        bytes: text.len() as i64,
+                        content_hash: capture.add_content("section", text),
+                        extra_hash: store_extras(capture, extra),
+                        ..Default::default()
+                    }
+                }
+                Item::Draft(..) => unreachable!("calls must precede response sections"),
+            })
+            .collect();
+        Some(sections)
+    }
+
+    fn usage(&mut self, capture: &mut ParsedCapture) -> Option<Usage> {
+        let mut fields = std::mem::take(&mut self.fields.usage);
+        if fields.is_empty() {
+            return None;
+        }
+        let usage = Usage {
+            prompt_tokens: count(&mut fields, "prompt_tokens"),
+            completion_tokens: count(&mut fields, "completion_tokens"),
+            total_tokens: count(&mut fields, "total_tokens"),
+            reasoning_tokens: detail(&mut fields, "completion_tokens_details", "reasoning_tokens"),
+            cached_tokens: detail(&mut fields, "prompt_tokens_details", "cached_tokens"),
+            cache_write_tokens: count(&mut fields, "cache_write_tokens"),
+            cache_write_5m_tokens: count(&mut fields, "cache_write_5m_tokens"),
+            cache_write_1h_tokens: count(&mut fields, "cache_write_1h_tokens"),
+            extra_hash: store_extras(capture, fields),
+        };
+        (usage != Usage::default()).then_some(usage)
+    }
+
+    fn ended(&self, done: bool) -> bool {
+        done
+    }
+
+    fn finished(&self) -> bool {
+        self.fields.finish_reason.is_some()
+    }
+
+    fn fields(&mut self) -> &mut CompletionFields {
+        &mut self.fields
+    }
+
+    fn provider_error(&self) -> bool {
+        self.fields.provider_error
+    }
+}
+
 impl Completion {
-    pub fn parse(&mut self, data: &[u8], streaming: bool) -> Result<(), &'static str> {
+    fn collect(&mut self, data: &[u8], streaming: bool) -> Result<(), &'static str> {
         let mut frame: Frame =
             serde_json::from_slice(data).map_err(|_| "invalid completion data")?;
         let metadata = frame.usage.is_some()
@@ -78,18 +193,18 @@ impl Completion {
             || frame.created.is_some()
             || frame.choices.as_ref().is_some_and(Vec::is_empty);
         if let Some(id) = nonempty(frame.id) {
-            self.id = Some(id);
+            self.fields.id = Some(id);
         }
         if let Some(model) = nonempty(frame.model) {
-            self.model = Some(model);
+            self.fields.model = Some(model);
         }
-        self.created = frame.created.or(self.created);
+        self.fields.created = frame.created.or(self.fields.created);
         if frame.error.is_some() {
-            self.provider_error = true;
+            self.fields.provider_error = true;
             return Ok(());
         }
         if let Some(usage) = frame.usage {
-            self.usage.push(usage);
+            self.fields.usage.push(usage);
         }
         let Some(mut choice) = frame
             .choices
@@ -98,7 +213,7 @@ impl Completion {
             .find(|c| c.index.unwrap_or(0) == 0)
         else {
             return if streaming && metadata {
-                self.extra.push(frame.extra);
+                self.fields.extra.push(frame.extra);
                 Ok(())
             } else {
                 Err("missing completion choice")
@@ -149,11 +264,11 @@ impl Completion {
                 Value::Array(vec![Value::Object(choice.extra)]),
             );
         }
-        if !frame.extra.is_empty() && self.extra.last() != Some(&frame.extra) {
-            self.extra.push(frame.extra);
+        if !frame.extra.is_empty() && self.fields.extra.last() != Some(&frame.extra) {
+            self.fields.extra.push(frame.extra);
         }
         if reason.is_some() {
-            self.finish_reason = reason;
+            self.fields.finish_reason = reason;
         }
         Ok(())
     }
@@ -209,98 +324,5 @@ impl Completion {
             self.items.push(Item::Draft(index, delta));
         }
         Ok(())
-    }
-
-    // A call occupies the position of its first fragment, even when other
-    // calls and prose arrive before its final argument.
-    pub fn finish_calls(&mut self, capture: &mut ParsedCapture, ts_us: i64) -> bool {
-        if !self
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Draft(..)))
-        {
-            return true;
-        }
-        let mut valid = true;
-        let mut ordered = Vec::new();
-        for item in std::mem::take(&mut self.items) {
-            let Item::Draft(index, draft) = item else {
-                ordered.push(item);
-                continue;
-            };
-            if draft.incomplete_arguments() {
-                valid = false;
-                continue;
-            }
-            let Some((mut call, extra)) = draft.store(capture, index) else {
-                valid = false;
-                continue;
-            };
-            if ordered.iter().any(|item| {
-                matches!(item, Item::Call(section)
-                if section.provider_index == Some(index)
-                   && section.provider_id.as_ref() == Some(&call.provider_id)
-                   && section.content_hash == call.content_hash)
-            }) {
-                continue;
-            }
-            call.extra_hash = store_extras(capture, extra);
-            ordered.push(Item::Call(Section {
-                kind: "ToolCall".into(),
-                content_hash: call.content_hash.clone(),
-                bytes: call.bytes,
-                provider_id: Some(call.provider_id.clone()),
-                provider_index: Some(call.index),
-                provider_type: call.provider_type.clone(),
-                ..Default::default()
-            }));
-            capture.inputs.push(ParsedEvent::ToolCall { ts_us, call });
-        }
-        self.items = ordered;
-        valid
-    }
-
-    pub fn sections(&mut self, capture: &mut ParsedCapture) -> Vec<Section> {
-        self.flush_inline();
-        std::mem::take(&mut self.items)
-            .into_iter()
-            .map(|item| match item {
-                Item::Call(section) => section,
-                Item::Text { kind, text, extra } => {
-                    let text = canonical(&text);
-                    Section {
-                        kind: kind.into(),
-                        bytes: text.len() as i64,
-                        content_hash: capture.add_content("section", text),
-                        extra_hash: store_extras(capture, extra),
-                        ..Default::default()
-                    }
-                }
-                Item::Draft(..) => unreachable!("calls must precede response sections"),
-            })
-            .collect()
-    }
-
-    pub fn extra_hash(&mut self, capture: &mut ParsedCapture) -> Option<String> {
-        store_extras(capture, std::mem::take(&mut self.extra))
-    }
-
-    pub fn usage(&mut self, capture: &mut ParsedCapture) -> Option<Usage> {
-        let mut fields = std::mem::take(&mut self.usage);
-        if fields.is_empty() {
-            return None;
-        }
-        let usage = Usage {
-            prompt_tokens: count(&mut fields, "prompt_tokens"),
-            completion_tokens: count(&mut fields, "completion_tokens"),
-            total_tokens: count(&mut fields, "total_tokens"),
-            reasoning_tokens: detail(&mut fields, "completion_tokens_details", "reasoning_tokens"),
-            cached_tokens: detail(&mut fields, "prompt_tokens_details", "cached_tokens"),
-            cache_write_tokens: count(&mut fields, "cache_write_tokens"),
-            cache_write_5m_tokens: count(&mut fields, "cache_write_5m_tokens"),
-            cache_write_1h_tokens: count(&mut fields, "cache_write_1h_tokens"),
-            extra_hash: store_extras(capture, fields),
-        };
-        (usage != Usage::default()).then_some(usage)
     }
 }

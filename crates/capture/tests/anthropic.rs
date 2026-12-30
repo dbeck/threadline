@@ -1,19 +1,20 @@
 mod common;
+#[path = "../../../tests/encoding.rs"]
+mod encoding;
+#[path = "../../../tests/process.rs"]
+mod process;
+#[path = "anthropic/response.rs"]
+mod response;
 
 use anyhow::Result;
 use common::*;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use threadline_capture::ExchangeCapture;
 use threadline_store::conversation::{ParsedEvent, Request, RequestMessage};
 use threadline_store::{ConversationStore, verify};
-use threadline_transport::events::{
-    BodySummary, ContentHeaders, EventKind, Protocol, ResponseHeaders, TransportEvent,
-};
+use threadline_transport::events::{EventKind, Protocol, TransportEvent};
 use uuid::Uuid;
-
-const MESSAGES: &str = "/v1/messages";
 
 fn begin(id: Uuid, path: &str) -> TransportEvent {
     let mut first = start(id, path, "identity");
@@ -23,35 +24,15 @@ fn begin(id: Uuid, path: &str) -> TransportEvent {
     first
 }
 
+// Replies with a message that adds nothing to the conversation.
 fn upload(writer: &mut ConversationStore, id: Uuid, path: &str, body: &[u8]) -> Result<()> {
-    let mut capture = ExchangeCapture::new(writer);
-    capture.apply(&begin(id, path))?;
-    capture.apply(&chunk(id, 1, 0, body))?;
-    capture.apply(&complete(id, 2, body.len()))?;
-    let summary = BodySummary {
-        request_bytes: body.len() as u64,
-        request_complete: true,
-        response_bytes: 0,
+    let reply = Reply {
+        protocol: Protocol::Anthropic,
+        ..Reply::json(br#"{"type":"message","content":[],"stop_reason":"pause_turn"}"#)
     };
-    let head = EventKind::ResponseStarted {
-        status: "200".parse()?,
-        headers: ResponseHeaders {
-            provider_request_id: None,
-            lb_request_id: None,
-            provider_receive_time: None,
-        },
-        content_headers: ContentHeaders {
-            content_type: Some("application/json".parse()?),
-            content_encoding: vec![],
-            content_length: None,
-        },
-    };
-    capture.apply(&event(id, 3, head))?;
-    let finished = EventKind::Completed {
-        status: "200".parse()?,
-        body: summary,
-    };
-    capture.apply(&event(id, 4, finished))?;
+    let mut events = reply.events(id, body);
+    events[0] = begin(id, path);
+    send(writer, false, events)?;
     Ok(())
 }
 

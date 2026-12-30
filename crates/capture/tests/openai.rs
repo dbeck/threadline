@@ -14,11 +14,10 @@ use tempfile::TempDir;
 use threadline_capture::ExchangeCapture;
 use threadline_store::conversation::ParsedEvent;
 use threadline_store::{ConversationStore, verify};
-use threadline_transport::events::{ContentHeaders, EventKind, Protocol, TransportEvent};
+use threadline_transport::events::{EventKind, Protocol, TransportEvent};
 use uuid::Uuid;
 
 const B: Uuid = Uuid::from_u128(0x01930000000070008000000000000002);
-const CHAT: &str = "/v1/chat/completions";
 
 #[test]
 fn parsed_only_keeps_ordered_history_and_scoped_sanitized_content() -> Result<()> {

@@ -185,13 +185,6 @@ impl Exchange {
         }
     }
 
-    // Anthropic responses keep their metadata only.
-    fn start_response(&mut self, head: ResponseHead, capture: &mut ParsedCapture) {
-        if self.protocol == Protocol::OpenAi {
-            self.response = Some(Response::start(&self.method, head, capture));
-        }
-    }
-
     fn complete_upload(
         &mut self,
         event: &TransportEvent,
@@ -236,12 +229,12 @@ impl Exchange {
         }
         if let RequestKind::Pending(early) = &mut self.kind {
             if let Some(early) = early.take() {
-                self.start_response(early.head, capture);
-                if let Some(response) = &mut self.response {
-                    for (observed, bytes) in early.chunks {
-                        response.push(&bytes, capture, observed);
-                    }
+                let mut response =
+                    Response::start(self.protocol, &self.method, early.head, capture);
+                for (observed, bytes) in early.chunks {
+                    response.push(&bytes, capture, observed);
                 }
+                self.response = Some(response);
             }
             self.kind = RequestKind::Chat;
         }
@@ -276,7 +269,10 @@ impl Exchange {
                 let head =
                     ResponseHead::record(status.as_u16(), headers, content_headers, capture, ts_us);
                 match &mut self.kind {
-                    RequestKind::Chat => self.start_response(head, capture),
+                    RequestKind::Chat => {
+                        let response = Response::start(self.protocol, &self.method, head, capture);
+                        self.response = Some(response);
+                    }
                     RequestKind::Pending(early) => {
                         *early = Some(EarlyResponse {
                             head,

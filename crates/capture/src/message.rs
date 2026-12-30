@@ -1,6 +1,6 @@
 use serde_json::Value;
 use threadline_store::canonical::{call, canonical};
-use threadline_store::conversation::{Block, Call, ParsedCapture, RequestMessage, Run};
+use threadline_store::conversation::{Block, Call, ParsedCapture, RequestMessage, Run, Section};
 
 use crate::fields::{Fields, store_fields};
 use crate::text;
@@ -132,4 +132,18 @@ pub(super) fn store_call(
         content_hash: capture.add_content("call", content),
         extra_hash: None,
     })
+}
+
+pub(super) const INCOMPLETE_CALL: &str = "incomplete tool call";
+
+pub(super) fn call_section(call: &Call) -> Section {
+    Section {
+        kind: "ToolCall".into(),
+        content_hash: call.content_hash.clone(),
+        bytes: call.bytes,
+        provider_id: Some(call.provider_id.clone()),
+        provider_index: Some(call.index),
+        provider_type: call.provider_type.clone(),
+        ..Default::default()
+    }
 }

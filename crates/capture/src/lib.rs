@@ -1,4 +1,5 @@
 mod anthropic;
+mod completion;
 pub mod decode;
 mod exchange;
 mod fields;
