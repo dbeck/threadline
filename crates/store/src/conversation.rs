@@ -38,6 +38,7 @@ pub enum IssueKind {
     Unparsed,
     Ambiguous,
     Interrupted,
+    Unresolved,
 }
 
 impl IssueKind {
@@ -46,6 +47,7 @@ impl IssueKind {
             Self::Unparsed => "unparsed",
             Self::Ambiguous => "ambiguous",
             Self::Interrupted => "interrupted",
+            Self::Unresolved => "unresolved",
         }
     }
 }
@@ -193,23 +195,28 @@ impl ParsedCapture {
             let ParsedEvent::CaptureIssue { issue_id, ts_us } = extra else {
                 anyhow::bail!("conflicting parsed evidence for {}", self.source_key);
             };
-            let expected = ids::issue(
-                *ts_us,
-                &exchange,
-                &self.source_key,
-                self.inputs.len() + offset,
-                "correlation",
-                "ambiguous",
-                self.issues.len() + offset,
-            );
-            let generated: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM capture_issue WHERE issue_id=?1
-                 AND exchange_id=?2 AND ts_us=?3 AND stage='correlation' AND kind='ambiguous')",
-                params![issue_id, exchange, ts_us],
-                |r| r.get(0),
-            )?;
+            let kind: Option<String> = db
+                .query_row(
+                    "SELECT kind FROM capture_issue WHERE issue_id=?1
+                     AND exchange_id=?2 AND ts_us=?3 AND stage='correlation'
+                     AND kind IN ('ambiguous', 'unresolved')",
+                    params![issue_id, exchange, ts_us],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let expected = kind.map(|kind| {
+                ids::issue(
+                    *ts_us,
+                    &exchange,
+                    &self.source_key,
+                    self.inputs.len() + offset,
+                    "correlation",
+                    &kind,
+                    self.issues.len() + offset,
+                )
+            });
             ensure!(
-                generated && *issue_id == expected
+                expected.as_ref() == Some(issue_id)
                     && self.inputs.iter().any(|input| {
                         matches!(input, ParsedEvent::RequestComplete { ts_us: time, .. } if time == ts_us)
                     }),

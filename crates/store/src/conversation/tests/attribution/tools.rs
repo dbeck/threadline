@@ -247,3 +247,72 @@ fn provider_id_collision_between_clients_requires_a_session() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn a_retry_after_an_earlier_tool_loop_answers_the_newest_turn() -> Result<()> {
+    both(|f| {
+        const CALL: &str = "read\n{}";
+        let request = |n, later: &[(&str, &str)]| {
+            let mut capture = exchange(n, "c", Some("h"), &[("user", "one")]);
+            let content_hash = capture.add_content("call", CALL);
+            let mut asked = message("assistant", CALL.as_bytes());
+            asked.runs.clear();
+            asked.calls.push(Call {
+                content_hash,
+                bytes: CALL.len() as i64,
+                ..call(0, "a")
+            });
+            request_of(&mut capture).messages.push(asked);
+            result(&mut capture, "a", "ok");
+            for (role, text) in later {
+                capture.add_content("text", text.as_bytes());
+                request_of(&mut capture)
+                    .messages
+                    .push(message(role, text.as_bytes()));
+            }
+            capture
+        };
+        let mut first = exchange(1, "c", Some("h"), &[("user", "one")]);
+        invoke(&mut first, "a", 0, CALL);
+        complete(&mut first, vec![], Some("tool_calls"));
+        f.write(first)?;
+        let mut answered = request(2, &[]);
+        answer(&mut answered, "answer");
+        f.write(answered)?;
+        let later = [("assistant", "answer"), ("user", "two")];
+        let mut cut = request(3, &later);
+        partial(&mut cut, "par");
+        f.write(cut)?;
+        let mut retry = request(4, &later);
+        answer(&mut retry, "done");
+        f.write(retry)?;
+        assert_eq!(
+            f.rows(
+                "SELECT turn.seq, status, content_hash FROM step JOIN turn USING(turn_id)
+                 WHERE step.kind='Prose' ORDER BY step.rowid"
+            )?,
+            [(0, "answer"), (1, "par"), (1, "done")]
+                .map(|(turn, text)| format!("{turn}|completed|{}", blobs::hash(text.as_bytes())))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn repeating_a_completed_tool_result_returns_to_the_turn_of_its_call() -> Result<()> {
+    both(|f| {
+        let mut first = exchange(1, "a", Some("h"), &[("user", "one")]);
+        invoke(&mut first, "a", 0, "read\n{}");
+        complete(&mut first, vec![], Some("tool_calls"));
+        f.write(first)?;
+        for (n, connection) in [(2, "a"), (3, "b")] {
+            let mut answered = exchange(n, connection, Some("h"), &[]);
+            result(&mut answered, "a", "ok");
+            answer(&mut answered, "done");
+            f.write(answered)?;
+        }
+        assert_eq!(f.rows("SELECT seq,status FROM turn")?, ["0|completed"]);
+        assert_eq!(count(f.db(), "step WHERE kind='ToolResult'"), 1);
+        Ok(())
+    })
+}

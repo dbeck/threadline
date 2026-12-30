@@ -2,6 +2,7 @@ mod apply;
 mod matching;
 mod request;
 mod response;
+mod threads;
 mod turns;
 
 use std::collections::{BTreeMap, HashMap};
@@ -67,7 +68,10 @@ struct Exchange {
     pending: Vec<Call>,
     thread_request: Option<Box<Request>>,
     #[serde(skip)]
-    blocks: BTreeMap<usize, Section>,
+    blocks: BTreeMap<usize, (Option<String>, Section)>,
+    // The exchange whose thread anchor completed this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continued_exchange: Option<String>,
     protocol: Protocol,
     thread: Vec<(String, String)>,
 }
@@ -136,7 +140,6 @@ struct CallTarget {
 struct ThreadAnchor {
     exchange_id: String,
     request: Box<Request>,
-    provider_message: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -244,7 +247,6 @@ impl ConversationTracker {
         }
         for anchor in self.threads.values().flatten() {
             refs.request(&anchor.request)?;
-            refs.add(&anchor.provider_message, None)?;
         }
         Ok(refs)
     }
@@ -275,6 +277,7 @@ impl ConversationTracker {
                 pending: Vec::new(),
                 protocol,
                 blocks: BTreeMap::new(),
+                continued_exchange: None,
                 thread: Vec::new(),
             },
         );

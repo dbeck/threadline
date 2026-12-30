@@ -9,11 +9,13 @@ fn persist(writer: &mut ConversationStore, capture: ParsedCapture, seq: i64) -> 
         .iter()
         .any(|event| matches!(event, ParsedEvent::RequestComplete { .. }))
     {
-        assert_eq!(recorded.len(), expected.len() + 1);
-        assert!(matches!(
-            recorded.last(),
-            Some(ParsedEvent::CaptureIssue { .. })
-        ));
+        // One for the unknown thread response, one for the supplied candidates.
+        assert_eq!(recorded.len(), expected.len() + 2);
+        assert!(
+            recorded[expected.len()..]
+                .iter()
+                .all(|event| matches!(event, ParsedEvent::CaptureIssue { .. }))
+        );
         assert_eq!(recorded[..expected.len()], expected);
     } else {
         assert_eq!(recorded, expected);

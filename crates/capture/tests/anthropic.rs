@@ -5,6 +5,8 @@ mod encoding;
 mod process;
 #[path = "anthropic/response.rs"]
 mod response;
+#[path = "anthropic/threads.rs"]
+mod threads;
 
 use anyhow::Result;
 use common::*;
@@ -47,7 +49,10 @@ impl Parsed {
         let (dir, mut writer, db) = store()?;
         upload(&mut writer, A, MESSAGES, body.to_string().as_bytes())?;
         writer.close()?;
-        assert_eq!(count(&db, "capture_issue"), 0);
+        // The thread of a single request continues a response that is not here.
+        let unknown = i64::from(body["thread"]["type"] == "continue");
+        assert_eq!(count(&db, "capture_issue WHERE kind='unresolved'"), unknown);
+        assert_eq!(count(&db, "capture_issue"), unknown);
         assert!(verify(dir.path())?.problems.is_empty());
         let request = request(&db, 2);
         Ok(Self { dir, db, request })

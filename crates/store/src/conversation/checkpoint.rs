@@ -121,7 +121,10 @@ fn interrupted(
         "invalid recovery issue"
     );
     ensure!(
-        matches!(kind.as_str(), "interrupted" | "unparsed" | "ambiguous"),
+        matches!(
+            kind.as_str(),
+            "interrupted" | "unparsed" | "ambiguous" | "unresolved"
+        ),
         "invalid issue kind"
     );
     Ok(kind == "interrupted")

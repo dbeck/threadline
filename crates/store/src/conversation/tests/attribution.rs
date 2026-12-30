@@ -3,6 +3,7 @@ use ModelEventKind::*;
 
 mod compaction;
 mod restart;
+mod threads;
 mod tools;
 
 struct Fixture {

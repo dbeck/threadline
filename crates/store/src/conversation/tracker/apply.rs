@@ -105,7 +105,19 @@ impl ConversationTracker {
                     // Correlation is a conclusion about this request. Keep the received
                     // evidence unchanged for retries and ordered replay.
                     let mut effective = request.as_ref().clone();
-                    updates.push(self.request(id, &mut effective, &summaries, *ts_us));
+                    let thread_session = self
+                        .resolve_thread(id, &mut effective, *ts_us)
+                        .unwrap_or_else(|issue| {
+                            issues.push(issue);
+                            None
+                        });
+                    updates.push(self.request(
+                        id,
+                        &mut effective,
+                        thread_session,
+                        &summaries,
+                        *ts_us,
+                    ));
                     if let Some(correlation) = &effective.correlation
                         && correlation.status == "ambiguous"
                     {
@@ -139,13 +151,19 @@ impl ConversationTracker {
                     );
                 }
                 ParsedEvent::ToolCall { call, .. } => self.call(id, call.clone()),
-                ParsedEvent::ResponseBlock { ordinal, block, .. } => {
+                ParsedEvent::ResponseBlock {
+                    ordinal,
+                    name,
+                    block,
+                    ..
+                } => {
                     if let Some(exchange) = self.exchanges.get_mut(id) {
+                        let block = (name.clone(), block.clone());
                         let previous = exchange
                             .blocks
                             .entry(*ordinal)
                             .or_insert_with(|| block.clone());
-                        ensure!(previous == block, "conflicting response block {ordinal}");
+                        ensure!(*previous == block, "conflicting response block {ordinal}");
                     }
                 }
                 ParsedEvent::ResponseComplete {
@@ -157,26 +175,17 @@ impl ConversationTracker {
                     served_model,
                     usage,
                     outcome,
-                    provider_message,
                     ..
                 } => {
                     let request = self.finish_exchange(id);
+                    let sections = self.take_sections(id, sections);
                     if *outcome == ResponseOutcome::Complete
                         && finish_reason.as_deref() != Some("refusal")
                         && let Some(response) = response_id.as_ref().filter(|id| !id.is_empty())
-                        && let (Some(request), Some(message)) = (request, provider_message)
+                        && let Some(request) = request
                     {
-                        // Keep the assistant suffix by blob reference, including signed blocks.
-                        self.threads
-                            .entry(response.clone())
-                            .or_default()
-                            .push(ThreadAnchor {
-                                exchange_id: id.to_owned(),
-                                request,
-                                provider_message: message.clone(),
-                            });
+                        self.save_anchor(id, response, request, &sections);
                     }
-                    let sections = self.take_sections(id, sections);
                     let completion = ResponseCompletion {
                         response_id: response_id.clone(),
                         created: *response_created,
@@ -185,6 +194,7 @@ impl ConversationTracker {
                         clean: *outcome == ResponseOutcome::Complete,
                         finish_reason: finish_reason.clone(),
                     };
+                    let sections = sections.into_iter().map(|(_, section)| section).collect();
                     updates.push(self.response(id, sections, completion, *ts_us, &mut text)?);
                 }
                 ParsedEvent::ExchangeFinished {
@@ -241,23 +251,25 @@ impl ConversationTracker {
         if sections.is_empty() {
             return Ok(None);
         }
+        let sections = sections.into_iter().map(|(_, section)| section).collect();
         self.response(id, sections, ResponseCompletion::default(), ts_us, text)
             .map(Some)
     }
 
-    fn take_sections(&mut self, id: &str, recorded: &[Section]) -> Vec<Section> {
+    /// Returns the response sections in order, with the recorded tool names.
+    fn take_sections(&mut self, id: &str, recorded: &[Section]) -> Vec<(Option<String>, Section)> {
         let Some(exchange) = self.exchanges.get_mut(id) else {
             return vec![];
         };
         let blocks = std::mem::take(&mut exchange.blocks);
-        let mut sections: Vec<Section> = if recorded.is_empty() {
+        let mut sections: Vec<_> = if recorded.is_empty() {
             blocks.into_values().collect()
         } else {
-            recorded.to_vec()
+            recorded.iter().map(|s| (None, s.clone())).collect()
         };
         let mut seen = std::collections::HashSet::new();
         sections.retain(
-            |section| match (&section.provider_id, section.provider_index) {
+            |(_, section)| match (&section.provider_id, section.provider_index) {
                 (Some(id), Some(index)) if section.kind == kind::TOOL_CALL => {
                     seen.insert((id.clone(), index, section.content_hash.clone()))
                 }
@@ -274,15 +286,18 @@ impl ConversationTracker {
             )) {
                 continue;
             }
-            sections.push(Section {
-                kind: kind::TOOL_CALL.into(),
-                provider_id: Some(call.provider_id),
-                provider_index: Some(call.index),
-                provider_type: call.provider_type,
-                content_hash: call.content_hash,
-                bytes: call.bytes,
-                ..Default::default()
-            });
+            sections.push((
+                Some(call.name),
+                Section {
+                    kind: kind::TOOL_CALL.into(),
+                    provider_id: Some(call.provider_id),
+                    provider_index: Some(call.index),
+                    provider_type: call.provider_type,
+                    content_hash: call.content_hash,
+                    bytes: call.bytes,
+                    ..Default::default()
+                },
+            ));
         }
         sections
     }

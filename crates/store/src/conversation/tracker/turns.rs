@@ -386,18 +386,11 @@ impl ConversationTracker {
             return (turn_id, turn_kind.to_string(), terminated);
         }
 
-        // A request can repeat several tool rounds. The newest resolvable
-        // result determines which turn receives this exchange's response.
-        for message in conversation.iter().rev() {
-            let Some(call_id) = &message.tool_call_id else {
-                continue;
-            };
-            let Some(step_id) = self.call_step(protocol, session_id, call_id) else {
-                continue;
-            };
-            if let Some((turn_id, kind)) = self.step_turn(&step_id) {
-                return (turn_id, kind, Vec::new());
-            }
+        // A new result continues the turn of its call. Repeated history must not
+        // redirect a retry or a resumed response away from the active turn.
+        let (repeated, new) = conversation.split_at(carried.min(conversation.len()));
+        if let Some((turn_id, kind)) = self.answered_turn(protocol, session_id, new) {
+            return (turn_id, kind, Vec::new());
         }
 
         if let Some(turn_id) = self
@@ -413,6 +406,10 @@ impl ConversationTracker {
             if kind != TURN_SIDE {
                 return (turn_id, kind, Vec::new());
             }
+        }
+
+        if let Some((turn_id, kind)) = self.answered_turn(protocol, session_id, repeated) {
+            return (turn_id, kind, Vec::new());
         }
 
         // A reused socket cannot move work across session boundaries.
@@ -437,6 +434,19 @@ impl ConversationTracker {
 
         let (turn_id, terminated) = self.new_turn(session_id, TURN_WORK, ts_us);
         (turn_id, TURN_WORK.to_string(), terminated)
+    }
+
+    /// The turn of the call answered by the newest result with a known call.
+    fn answered_turn(
+        &self,
+        protocol: Protocol,
+        session_id: &str,
+        messages: &[&RequestMessage],
+    ) -> Option<(String, String)> {
+        messages.iter().rev().find_map(|message| {
+            let step_id = self.call_step(protocol, session_id, message.tool_call_id.as_ref()?)?;
+            self.step_turn(&step_id)
+        })
     }
 
     fn step_turn(&self, step_id: &str) -> Option<(String, String)> {

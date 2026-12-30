@@ -154,6 +154,21 @@ fn scenarios(name: &str) -> Vec<ParsedCapture> {
                 with_body_key(4, Some("fresh"), "new"),
             ]
         }
+        "thread" => {
+            let mut first = call_request(1, "one", "read\n{}");
+            threads::thread(&mut first, None, "m1");
+            let mut result = tool_result(2, "ok");
+            threads::thread(&mut result, Some("m1"), "m2");
+            let finish = threads::split_response(&mut result);
+            let next = threads::answered(3, None, &[("user", "next")], Some("m2"));
+            // The second response replaced the first one.
+            let stale = threads::answered(4, None, &[("user", "stale")], Some("m1"));
+            vec![first, result, finish, next, stale]
+        }
+        "unresolved" => vec![
+            threads::answered(1, None, &[("user", "one")], None),
+            threads::answered(2, None, &[("user", "two")], Some("missing")),
+        ],
         "identity" => vec![
             with_body_key(1, None, "one"),
             with_body_key(2, None, "two"),
@@ -256,6 +271,8 @@ fn hard_restart_matches_uninterrupted_writer() -> Result<()> {
         ("adoption", 2),
         ("adoption", 3),
         ("shift", 3),
+        ("thread", 1),
+        ("thread", 3),
     ] {
         let baseline = tempdir()?;
         let mut control = write_prefix(baseline.path(), name, stop, 0)?;
@@ -290,6 +307,10 @@ fn hard_restart_matches_uninterrupted_writer() -> Result<()> {
             match name {
                 "identity" => assert_eq!(count(&db, "session"), 2),
                 "side" => assert_eq!(count(&db, "turn"), 1),
+                "thread" => {
+                    assert_eq!(count(&db, "session"), 2);
+                    assert_eq!(count(&db, "capture_issue WHERE kind='unresolved'"), 1);
+                }
                 "history" => {
                     assert_eq!(count(&db, "session"), 1);
                     assert_eq!(count(&db, "step"), 174 + 2 * 3);
@@ -481,48 +502,21 @@ fn failed_checkpoint_rolls_back_the_whole_change_and_poisons_the_writer() -> Res
 }
 
 #[test]
-fn thread_anchors_preserve_all_eligible_requests_and_assistant_suffixes() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path();
-    for n in 1..=3 {
-        let mut writer = ConversationStore::open(root)?;
-        let mut capture = exchange(n, "c", Some("h"), &[("user", "prompt")]);
-        request_of(&mut capture).thread = Some(ThreadRef {
-            kind: "thread".into(),
-            object: json!({"id": n}),
-            ..Default::default()
-        });
-        let suffix = capture.add_content("provider_message", b"assistant suffix");
-        answer(&mut capture, "answer");
-        let Some(ParsedEvent::ResponseComplete {
-            provider_message,
-            response_id,
-            finish_reason,
-            ..
-        }) = capture.inputs.last_mut()
-        else {
-            unreachable!()
-        };
-        *provider_message = Some(suffix);
-        *response_id = Some("shared".into());
-        if n == 2 {
-            *finish_reason = Some("refusal".into());
+fn an_unresolved_response_survives_a_crash_with_one_issue() -> Result<()> {
+    for save_at in 0..=1 {
+        let dir = tempdir()?;
+        kill_after_commit(dir.path(), "unresolved", 2, save_at)?;
+        let db = Connection::open(dir.path().join("store.db"))?;
+        let before = snapshot(&db)?;
+        for _ in 0..2 {
+            let mut writer = ConversationStore::open(dir.path())?;
+            let mut next = scenarios("unresolved");
+            assert!(writer.apply(next.remove(1), None)?.1.is_empty());
+            assert_eq!(snapshot(&db)?, before);
+            assert_eq!(count(&db, "capture_issue WHERE kind='unresolved'"), 1);
+            assert_eq!(count(&db, "capture_issue"), 1);
         }
-        writer.apply(capture, None)?;
-        writer.close()?;
-    }
-    let db = Connection::open(root.join("store.db"))?;
-    let state: Vec<u8> = db.query_row("SELECT state FROM checkpoint", [], |r| r.get(0))?;
-    let state: Value = serde_json::from_slice(&state)?;
-    let tracker = &state["tracker"];
-    let anchors = tracker["threads"]["shared"].as_array().unwrap();
-    assert_eq!(anchors.len(), 2);
-    for (anchor, n) in anchors.iter().zip([1, 3]) {
-        assert_eq!(anchor["request"]["thread"]["object"]["id"], n);
-        assert_eq!(anchor["provider_message"], blobs::hash(b"assistant suffix"));
-    }
-    for exchange in tracker["exchanges"].as_object().unwrap().values() {
-        assert!(exchange["thread_request"].is_null());
+        assert!(crate::verify(dir.path())?.problems.is_empty());
     }
     Ok(())
 }

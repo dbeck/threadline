@@ -5,6 +5,7 @@ impl ConversationTracker {
         &mut self,
         exchange_id: &str,
         request: &mut Request,
+        thread_session: Option<String>,
         summaries: &[String],
         ts_us: i64,
     ) -> ConversationUpdate {
@@ -26,9 +27,11 @@ impl ConversationTracker {
             .exchanges
             .get(exchange_id)
             .and_then(|exchange| exchange.harness_session.clone());
-        let (session_id, carried, terminated_turns, completed_session, side) = match stated {
-            Some(harness) => {
-                let session_id = self.session_for_harness(&harness.harness_id, ts_us);
+        let known = stated
+            .map(|harness| self.session_for_harness(&harness.harness_id, ts_us))
+            .or(thread_session);
+        let (session_id, carried, terminated_turns, completed_session, side) = match known {
+            Some(session_id) => {
                 let carried = self.carried(&session_id, request);
                 (session_id, carried, Vec::new(), None, None)
             }
@@ -65,6 +68,23 @@ impl ConversationTracker {
             started_ts_us: session.started_ts_us,
             last_ts_us: ts_us,
         });
+
+        // Without the earlier messages, equal text does not show that a prompt was
+        // sent before. Only an unfinished turn can be waiting for a retry.
+        let carried = if request.unresolved_thread
+            && self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|session| session.active_turn.is_none())
+        {
+            request
+                .conversation()
+                .take(carried)
+                .take_while(|message| !message.opens_turn())
+                .count()
+        } else {
+            carried
+        };
 
         let side_retry = self.side_retry(&session_id, request, carried);
         let carried = if side_retry.is_some() {
