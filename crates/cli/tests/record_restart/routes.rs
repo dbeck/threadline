@@ -73,7 +73,7 @@ enum Evidence {
     Header,
 }
 
-async fn call_and_result(evidence: Evidence, restart: bool) -> Result<Run> {
+async fn across_listeners(evidence: Evidence, restart: bool) -> Result<Run> {
     let (mut run, mut proxy) = Run::start_routes(tempdir()?, false, 2).await?;
     let messages = history("first");
     let header = (evidence == Evidence::Header).then_some(CLIENT);
@@ -97,7 +97,7 @@ async fn call_and_result(evidence: Evidence, restart: bool) -> Result<Run> {
     let mut retained = Vec::new();
     let mut earlier = Vec::new();
     // Follow the origins when the listeners change places.
-    let mut routes = [A, B, A];
+    let mut routes = [A, A, B];
     for phase in 0..3 {
         let stream = run
             .chat_at(&proxy, routes[phase], requests[phase], header)
@@ -132,11 +132,11 @@ async fn call_and_result(evidence: Evidence, restart: bool) -> Result<Run> {
 }
 
 #[tokio::test]
-async fn a_result_on_another_listener_finds_its_call_after_a_restart() -> Result<()> {
+async fn a_conversation_continues_on_another_listener_between_turns() -> Result<()> {
     timeout(Duration::from_secs(40), async {
         for evidence in [Evidence::History, Evidence::CallId, Evidence::Header] {
-            let control = call_and_result(evidence, false).await?;
-            compare(&control, &call_and_result(evidence, true).await?)?;
+            let control = across_listeners(evidence, false).await?;
+            compare(&control, &across_listeners(evidence, true).await?)?;
         }
         Ok(())
     })
@@ -156,12 +156,14 @@ async fn a_bare_result_with_two_possible_calls_stays_unlinked() -> Result<()> {
             }
             let sessions = text_rows(&run, "SELECT session_id FROM session ORDER BY session_id")?;
             assert_eq!(sessions.len(), 2);
+            let mut route = B;
             if restart {
                 run.origins.reverse();
+                route = A;
                 proxy = run.restart(proxy, false, false).await?;
             }
             let id = run
-                .chat_at(&proxy, B, &history("second")[3..4], None)
+                .chat_at(&proxy, route, &history("second")[3..4], None)
                 .await?
                 .reply(&run, "done", "identity")
                 .await?;
@@ -196,9 +198,9 @@ async fn a_bare_result_with_two_possible_calls_stays_unlinked() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_carried_call_matches_equivalent_arguments_on_another_listener() -> Result<()> {
+async fn a_carried_call_matches_equivalent_arguments() -> Result<()> {
     timeout(Duration::from_secs(10), async {
-        let (run, proxy) = Run::start_routes(tempdir()?, false, 2).await?;
+        let (run, proxy) = Run::start(tempdir()?, false).await?;
         let call = |id: &str, arguments: &str| {
             json!({"index":0,"id":id,"type":"function",
                    "function":{"name":"read","arguments":arguments}})
@@ -215,7 +217,7 @@ async fn a_carried_call_matches_equivalent_arguments_on_another_listener() -> Re
             call("renamed", r#"{ "b": 2, "a": 1 }"#),
             call("changed", r#"{"a":1,"b":3}"#),
         ]});
-        run.chat_at(&proxy, B, &[user("ask"), carried], Some(CLIENT))
+        run.chat_at(&proxy, A, &[user("ask"), carried], Some(CLIENT))
             .await?
             .reply(&run, "done", "identity")
             .await?;
@@ -249,7 +251,7 @@ async fn a_carried_call_matches_equivalent_arguments_on_another_listener() -> Re
 #[tokio::test]
 async fn a_store_can_gain_and_lose_a_listener_between_runs() -> Result<()> {
     timeout(Duration::from_secs(20), async {
-        let control = call_and_result(Evidence::History, false).await?;
+        let control = across_listeners(Evidence::History, false).await?;
         let (mut run, mut proxy) = Run::start(tempdir()?, false).await?;
         let messages = history("first");
         run.chat(&proxy, &messages[..2], false)
@@ -258,11 +260,12 @@ async fn a_store_can_gain_and_lose_a_listener_between_runs() -> Result<()> {
             .await?;
         run.origins.push(Origin::bind("openai").await?);
         proxy = run.restart(proxy, false, false).await?;
-        run.chat_at(&proxy, B, &messages[..4], None)
+        run.chat(&proxy, &messages[..4], false)
             .await?
             .reply(&run, "done", "identity")
             .await?;
-        run.origins.pop();
+        // Only the new listener remains for the next turn.
+        run.origins.remove(0);
         proxy = run.restart(proxy, true, false).await?;
         run.chat(&proxy, &messages, false)
             .await?

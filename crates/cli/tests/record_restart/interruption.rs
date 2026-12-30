@@ -296,7 +296,7 @@ async fn pending_beside_completed(raw: bool) -> Result<()> {
     assert_eq!(raw_events(&run, &id)?, events);
     assert_eq!(run.inputs(&completed)?, inputs);
     let prior = snapshot(&run.db)?;
-    run.chat_at(&proxy, 0, &messages[3..4], None)
+    run.chat_at(&proxy, 1, &messages[3..4], None)
         .await?
         .reply(&run, "done", "identity")
         .await?;

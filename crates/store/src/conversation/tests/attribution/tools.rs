@@ -138,7 +138,7 @@ fn carried_old_result_does_not_redirect_the_new_answer() -> Result<()> {
 }
 
 #[test]
-fn conflicting_targets_are_not_guessed_or_shared_across_protocols() -> Result<()> {
+fn conflicting_targets_are_not_guessed() -> Result<()> {
     both(|f| {
         let mut capture = exchange(1, "c", Some("h"), &[("user", "same")]);
         invoke(&mut capture, "collision", 0, "read\n{}");
@@ -149,17 +149,10 @@ fn conflicting_targets_are_not_guessed_or_shared_across_protocols() -> Result<()
         result(&mut next, "collision", "unresolved");
         f.write(next)?;
         assert_eq!(f.rows("SELECT kind FROM capture_issue")?, ["ambiguous"]);
-        let mut third = exchange(3, "other", Some("h"), &[]);
-        if let ParsedEvent::ExchangeStarted { protocol, .. } = &mut third.inputs[0] {
-            *protocol = "anthropic".into();
-        }
-        result(&mut third, "collision", "other");
-        f.write(third)?;
         assert_eq!(
             f.rows("SELECT parent_id FROM step WHERE kind='ToolResult'")?,
-            ["", ""]
+            [""]
         );
-        assert_eq!(count(f.db(), "capture_issue"), 1);
         Ok(())
     })
 }

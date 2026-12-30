@@ -58,12 +58,8 @@ Once all listeners are ready, Threadline prints their addresses in
 command-line order. Set the listener port to `0` to let the operating
 system choose an available port.
 
-Each listener can serve multiple conversations. A conversation can continue on
-another listener, including between a tool call and its result. It can also
-change between the two protocols, except that a result is linked only to a call
-made with the same protocol. Clients that share a session identifier can end up
-in the same conversation. Use separate stores to isolate them. The store does
-not identify which server handled a request.
+Each listener can serve multiple conversations. Between turns, a conversation
+can continue on another listener and with the other protocol. 
 
 To choose the protocol of a route yourself, put it first, as in
 `--route openai=LISTEN=URL`.

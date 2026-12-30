@@ -413,7 +413,7 @@ impl ConversationTracker {
             if earlier {
                 return connection;
             }
-            if divergent && matches!(protocol, Protocol::OpenAi | Protocol::Anthropic) {
+            if divergent {
                 return connection;
             }
             if !call_sessions.is_empty() {
@@ -487,7 +487,7 @@ impl ConversationTracker {
         if earlier {
             return connection;
         }
-        if divergent && matches!(protocol, Protocol::OpenAi | Protocol::Anthropic) {
+        if divergent {
             return connection;
         }
         if best.len() > 1 {

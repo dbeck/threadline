@@ -373,8 +373,7 @@ async fn switching_retention_and_removing_raw_evidence_leave_the_same_conversati
     .await?
 }
 
-// With two listeners each client sends its call through one and the result
-// through the other.
+// With two listeners each client uses its own.
 async fn parallel(restart: bool, routes: usize) -> Result<Run> {
     let (run, mut proxy) = Run::start_routes(tempdir()?, false, routes).await?;
     let last = routes - 1;
@@ -387,8 +386,8 @@ async fn parallel(restart: bool, routes: usize) -> Result<Run> {
     if restart {
         proxy = run.restart(proxy, false, false).await?;
     }
-    let right = run.chat(&proxy, &b[..4], false).await?;
-    let left = run.chat_at(&proxy, last, &a[..4], None).await?;
+    let right = run.chat_at(&proxy, last, &b[..4], None).await?;
+    let left = run.chat(&proxy, &a[..4], false).await?;
     tokio::try_join!(
         right.reply(&run, "B done", "identity"),
         left.reply(&run, "A done", "identity")
