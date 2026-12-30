@@ -1,4 +1,9 @@
+#[path = "anthropic/attribution.rs"]
+mod attribution;
 mod common;
+#[allow(dead_code)]
+#[path = "../../../tests/conversation.rs"]
+mod conversation;
 #[path = "../../../tests/encoding.rs"]
 mod encoding;
 #[path = "../../../tests/process.rs"]

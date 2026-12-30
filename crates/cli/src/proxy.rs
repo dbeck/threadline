@@ -47,12 +47,14 @@ pub(super) fn routes(specs: &[String], recording: bool) -> Result<Vec<Route>> {
         let position = index + 1;
         let (protocol, value) = match spec.split_once('=') {
             Some(("openai", route)) => (Protocol::OpenAi, route),
-            _ if recording => {
-                anyhow::bail!("route {position}: recording requires openai=LISTEN=URL")
-            }
+            Some(("anthropic", route)) => (Protocol::Anthropic, route),
+            _ if recording => anyhow::bail!(
+                "route {position}: recording requires openai=LISTEN=URL or anthropic=LISTEN=URL"
+            ),
             // A listener address contains a colon and a protocol name never does.
             Some((prefix, _)) if !prefix.contains(':') => anyhow::bail!(
-                "route {position}: expected [openai=]LISTEN=URL with LISTEN as HOST:PORT"
+                "route {position}: expected [PROTOCOL=]LISTEN=URL with PROTOCOL as openai or \
+                 anthropic and LISTEN as HOST:PORT"
             ),
             _ => (Protocol::Raw, spec.as_str()),
         };

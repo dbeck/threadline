@@ -10,6 +10,8 @@ use tempfile::{TempDir, tempdir};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 
+#[path = "record_restart/anthropic.rs"]
+mod anthropic;
 #[allow(dead_code)]
 mod common;
 #[path = "../../../tests/conversation.rs"]
@@ -32,17 +34,34 @@ mod stream;
 use common::{cli, stdout};
 use conversation::{normalized, parsed_hashes, snapshot, stripped_copy};
 use proxy::{Proxy, db, headers, read_chunk, request_at};
-use recorder::{count, record_routes};
+use recorder::count;
 use stream::*;
+
+struct Origin {
+    protocol: &'static str,
+    listener: TcpListener,
+}
+
+impl Origin {
+    async fn bind(protocol: &'static str) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Ok(Self { protocol, listener })
+    }
+}
 
 struct Run {
     dir: TempDir,
     db: Connection,
-    origins: Vec<TcpListener>,
+    origins: Vec<Origin>,
 }
 
-async fn launch(root: &Path, origins: &[TcpListener], raw: bool) -> Result<Proxy> {
-    record_routes(root, &origins.iter().collect::<Vec<_>>(), raw).await
+async fn launch(root: &Path, origins: &[Origin], raw: bool) -> Result<Proxy> {
+    let mut routes = Vec::with_capacity(origins.len());
+    for origin in origins {
+        let url = format!("http://{}", origin.listener.local_addr()?);
+        routes.push((origin.protocol, url));
+    }
+    Proxy::record_protocols(root, &routes, raw).await
 }
 
 impl Run {
@@ -51,9 +70,17 @@ impl Run {
     }
 
     async fn start_routes(dir: TempDir, raw: bool, routes: usize) -> Result<(Self, Proxy)> {
-        let mut origins = Vec::with_capacity(routes);
-        for _ in 0..routes {
-            origins.push(TcpListener::bind("127.0.0.1:0").await?);
+        Self::start_protocols(dir, raw, &vec!["openai"; routes]).await
+    }
+
+    async fn start_protocols(
+        dir: TempDir,
+        raw: bool,
+        protocols: &[&'static str],
+    ) -> Result<(Self, Proxy)> {
+        let mut origins = Vec::with_capacity(protocols.len());
+        for protocol in protocols {
+            origins.push(Origin::bind(protocol).await?);
         }
         let proxy = launch(dir.path(), &origins, raw).await?;
         let db = db(dir.path())?;
@@ -178,10 +205,14 @@ fn history(prompt: &str) -> Vec<Value> {
 }
 
 fn compare(control: &Run, run: &Run) -> Result<()> {
+    compare_with_issues(control, run, 0)
+}
+
+fn compare_with_issues(control: &Run, run: &Run, issues: i64) -> Result<()> {
     assert_eq!(normalized(&control.db)?, normalized(&run.db)?);
     assert_eq!(parsed_hashes(&control.db)?, parsed_hashes(&run.db)?);
     for capture in [control, run] {
-        assert_eq!(count(&capture.db, "capture_issue")?, 0);
+        assert_eq!(count(&capture.db, "capture_issue")?, issues);
         assert!(
             threadline_store::verify(capture.root())?
                 .problems

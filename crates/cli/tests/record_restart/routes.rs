@@ -3,11 +3,11 @@ use super::*;
 const A: usize = 0;
 const B: usize = 1;
 
-fn user(text: &str) -> Value {
+pub fn user(text: &str) -> Value {
     json!({"role":"user","content":text})
 }
 
-fn text_rows(run: &Run, sql: &str) -> Result<Vec<String>> {
+pub fn text_rows(run: &Run, sql: &str) -> Result<Vec<String>> {
     let mut stmt = run.db.prepare(sql)?;
     Ok(stmt
         .query_map([], |row| row.get(0))?
@@ -256,7 +256,7 @@ async fn a_store_can_gain_and_lose_a_listener_between_runs() -> Result<()> {
             .await?
             .tool(&run, "first")
             .await?;
-        run.origins.push(TcpListener::bind("127.0.0.1:0").await?);
+        run.origins.push(Origin::bind("openai").await?);
         proxy = run.restart(proxy, false, false).await?;
         run.chat_at(&proxy, B, &messages[..4], None)
             .await?

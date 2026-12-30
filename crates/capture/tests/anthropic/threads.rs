@@ -17,15 +17,15 @@ fn round(sent: Vec<Value>, reply: Value, reason: &'static str) -> Round {
     }
 }
 
-fn assistant_text(text: &str) -> Value {
+pub(super) fn assistant_text(text: &str) -> Value {
     json!([{"type":"text","text":text}])
 }
 
-fn result(call: &str) -> Value {
+pub(super) fn result(call: &str) -> Value {
     user(json!([{"type":"tool_result","tool_use_id":call,"content":"done"}]))
 }
 
-fn opened(messages: Vec<Value>) -> Value {
+pub(super) fn opened(messages: Vec<Value>) -> Value {
     json!({"model":"m","max_tokens":8,"system":"be brief",
         "tools":[{"name":"read","input_schema":{}}],"messages":messages})
 }
@@ -41,21 +41,21 @@ fn continued(previous: &str, messages: Vec<Value>) -> Value {
         "thread":{"type":"continue","previous_message_id":previous}})
 }
 
-fn reply(id: &str, content: &Value, reason: &str) -> String {
+pub(super) fn reply(id: &str, content: &Value, reason: &str) -> String {
     json!({"id":id,"type":"message","role":"assistant","model":"served","content":content,
         "stop_reason":reason,"usage":{"input_tokens":3,"output_tokens":2}})
     .to_string()
 }
 
-struct Recorder {
-    dir: TempDir,
-    db: Connection,
-    writer: Option<ConversationStore>,
+pub(super) struct Recorder {
+    pub(super) dir: TempDir,
+    pub(super) db: Connection,
+    pub(super) writer: Option<ConversationStore>,
     exchanges: u128,
 }
 
 impl Recorder {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let (dir, writer, db) = store()?;
         Ok(Self {
             dir,
@@ -65,13 +65,13 @@ impl Recorder {
         })
     }
 
-    fn restart(&mut self) -> Result<()> {
+    pub(super) fn restart(&mut self) -> Result<()> {
         self.writer.take().unwrap().close()?;
         self.writer = Some(ConversationStore::open(self.dir.path())?);
         Ok(())
     }
 
-    fn events(&mut self, body: &Value, reply: Reply) -> Vec<TransportEvent> {
+    pub(super) fn events(&mut self, body: &Value, reply: Reply) -> Vec<TransportEvent> {
         let id = Uuid::from_u128(A.as_u128() + 16 + self.exchanges);
         self.exchanges += 1;
         let reply = Reply {
@@ -85,19 +85,25 @@ impl Recorder {
         events
     }
 
-    fn write(&mut self, events: Vec<TransportEvent>) -> Result<()> {
+    pub(super) fn write(&mut self, events: Vec<TransportEvent>) -> Result<()> {
         send(self.writer.as_mut().unwrap(), false, events)?;
         Ok(())
     }
 
-    fn send(&mut self, body: &Value, id: &str, content: &Value, reason: &str) -> Result<()> {
+    pub(super) fn send(
+        &mut self,
+        body: &Value,
+        id: &str,
+        content: &Value,
+        reason: &str,
+    ) -> Result<()> {
         let bytes = reply(id, content, reason);
         let events = self.events(body, Reply::json(bytes.as_bytes()));
         self.write(events)
     }
 
     /// Records a request whose client disconnects before the response ends.
-    fn disconnect(&mut self, body: &Value, id: &str) -> Result<()> {
+    pub(super) fn disconnect(&mut self, body: &Value, id: &str) -> Result<()> {
         let start = json!({"type":"message_start","message":{"id":id,"type":"message",
             "role":"assistant","model":"served","content":[],"usage":{}}});
         let bytes = format!("event: message_start\ndata: {start}\n\n");
@@ -109,7 +115,7 @@ impl Recorder {
         self.write(events)
     }
 
-    fn rows(&self, sql: &str) -> Vec<String> {
+    pub(super) fn rows(&self, sql: &str) -> Vec<String> {
         text(&self.db, sql)
     }
 
@@ -117,14 +123,14 @@ impl Recorder {
         self.rows("SELECT kind FROM turn ORDER BY rowid")
     }
 
-    fn issues(&self) -> Vec<String> {
+    pub(super) fn issues(&self) -> Vec<String> {
         self.rows(
             "SELECT kind||'|'||stage||'|'||detail||'|'||COALESCE(candidates_json,'')
              FROM capture_issue ORDER BY rowid",
         )
     }
 
-    fn close(mut self) -> Result<Self> {
+    pub(super) fn close(mut self) -> Result<Self> {
         self.writer.take().unwrap().close()?;
         assert!(verify(self.dir.path())?.problems.is_empty());
         Ok(self)

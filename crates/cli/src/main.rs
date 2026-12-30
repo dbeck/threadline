@@ -20,13 +20,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Forward HTTP requests. With --store <DIR>, record conversations too.
-    #[command(after_help = r"Example with two model servers
+    #[command(after_help = r"Example with a local model server and the Anthropic API
 
   threadline proxy --store ./conversation \
     --route openai=127.0.0.1:8787=http://127.0.0.1:11434 \
-    --route openai=127.0.0.1:8790=http://127.0.0.1:8000")]
+    --route anthropic=127.0.0.1:8790=https://api.anthropic.com")]
     Proxy {
-        /// Repeat --route to serve several listeners. Recording requires the protocol openai.
+        /// Repeat --route to serve several listeners. Recording requires the protocol openai or anthropic.
         #[arg(long = "route", required = true, value_name = "[PROTOCOL=]LISTEN=URL")]
         routes: Vec<String>,
         /// Retain transport events and original body bytes on every route. Requires --store.

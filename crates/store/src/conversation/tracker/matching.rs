@@ -307,14 +307,45 @@ impl ConversationTracker {
         }
     }
 
+    /// The length of the longest session history that the request repeats in
+    /// full, or zero if several sessions share it.
+    fn known_history(&self, incoming: &[(String, String)]) -> usize {
+        let mut longest = 0;
+        let mut unique = false;
+        for session in self.sessions.values() {
+            let mut stored = session.history.iter().filter(|entry| entry.is_message);
+            let mut length = 0;
+            let repeated = stored.all(|entry| {
+                length += 1;
+                incoming
+                    .get(length - 1)
+                    .is_some_and(|(kind, hash)| *hash == entry.hash && same_kind(&entry.kind, kind))
+            });
+            if repeated && length >= longest {
+                unique = length > longest;
+                longest = length;
+            }
+        }
+        if unique { longest } else { 0 }
+    }
+
     fn candidate_session(&self, exchange_id: &str, request: &mut Request) -> Option<String> {
         let protocol = self
             .exchanges
             .get(exchange_id)
             .map(|exchange| exchange.protocol)
             .unwrap_or(Protocol::OpenAi);
+        // A result inside a known history repeats that session's call, which can
+        // share its ID with a call of another client.
+        let mut known = self.known_history(&Self::request_hashes(request));
         let mut call_sessions: Vec<String> = request
             .conversation()
+            .filter(|message| {
+                let units = message.written().len();
+                let repeated = units > 0 && units <= known;
+                known = known.saturating_sub(units);
+                !repeated
+            })
             .filter_map(|message| message.tool_call_id.as_deref())
             .filter_map(|call_id| self.calls.get(&(protocol, call_id.to_string())))
             .flat_map(|targets| targets.iter().map(|target| target.session_id.clone()))

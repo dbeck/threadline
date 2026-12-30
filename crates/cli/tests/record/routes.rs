@@ -1,13 +1,13 @@
 use super::*;
 
 #[test]
-fn help_shows_how_to_record_two_servers() -> Result<()> {
+fn help_shows_how_to_record_both_protocols() -> Result<()> {
     let output = std::process::Command::new(BIN)
         .args(["proxy", "--help"])
         .output()?;
     let help = String::from_utf8(stdout(output))?;
     assert!(help.contains("Repeat --route"));
-    assert_eq!(help.matches("--route openai=").count(), 2);
+    assert!(help.contains("--route openai=") && help.contains("--route anthropic="));
     assert!(help.contains("every route"));
     assert!(help.contains("without --raw"));
     Ok(())
@@ -73,16 +73,17 @@ async fn rejects_invalid_routes_before_preparing_the_first_listener() -> Result<
 }
 
 #[tokio::test]
-async fn forwards_two_routes_without_creating_files() -> Result<()> {
+async fn forwards_every_route_without_creating_files() -> Result<()> {
     timeout(Duration::from_secs(8), async {
         let dir = tempdir()?;
         let origins = [
             TcpListener::bind("127.0.0.1:0").await?,
             TcpListener::bind("127.0.0.1:0").await?,
+            TcpListener::bind("127.0.0.1:0").await?,
         ];
         let mut cmd = Command::new(BIN);
         cmd.current_dir(dir.path()).arg("proxy");
-        for (protocol, origin) in ["", "openai="].iter().zip(&origins) {
+        for (protocol, origin) in ["", "openai=", "anthropic="].iter().zip(&origins) {
             let url = format!("http://{}", origin.local_addr()?);
             cmd.arg("--route")
                 .arg(format!("{protocol}127.0.0.1:0={url}"));

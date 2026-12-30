@@ -63,7 +63,7 @@ impl Stream {
             body.len()
         );
         let client = request_at(proxy.addresses[route], request.as_bytes()).await?;
-        let (socket, _) = timeout(Duration::from_secs(4), run.origins[route].accept())
+        let (socket, _) = timeout(Duration::from_secs(4), run.origins[route].listener.accept())
             .await
             .with_context(|| format!("origin {route} received no request for {path}"))??;
         let mut upstream = BufReader::new(socket);
@@ -131,6 +131,12 @@ impl Stream {
 
     pub async fn frame(&mut self, data: &str) -> Result<()> {
         self.chunk(format!("data: {data}\n\n").as_bytes()).await
+    }
+
+    pub async fn event(&mut self, event: &Value) -> Result<()> {
+        let kind = event["type"].as_str().unwrap();
+        self.chunk(format!("event: {kind}\ndata: {event}\n\n").as_bytes())
+            .await
     }
 
     pub async fn finish(mut self, run: &Run) -> Result<String> {
