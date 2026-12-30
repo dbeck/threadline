@@ -4,7 +4,18 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-pub(crate) fn acquire(path: &Path) -> Result<File> {
+/// Exclusive write access to a store.
+pub(crate) struct WriterLock(File);
+
+impl Drop for WriterLock {
+    /// A child process that is starting shares the open lock file until it
+    /// runs its program, and closing the file here would leave it locked.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn acquire(path: &Path) -> Result<WriterLock> {
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -19,5 +30,21 @@ pub(crate) fn acquire(path: &Path) -> Result<File> {
     }
     file.set_len(0)?;
     writeln!(file, "{}", std::process::id())?;
-    Ok(file)
+    Ok(WriterLock(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_released_lock_is_free_while_a_child_shares_its_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("writer.lock");
+        let lock = acquire(&path)?;
+        let _shared = lock.0.try_clone()?;
+        drop(lock);
+        acquire(&path)?;
+        Ok(())
+    }
 }

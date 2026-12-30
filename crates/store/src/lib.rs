@@ -41,7 +41,7 @@ pub struct Store {
     db: Connection,
     // Tests replace this to simulate a disk that cannot make a file durable.
     sync_blob: fn(&Path, &Path) -> Result<()>,
-    _lock: File,
+    _lock: lock::WriterLock,
 }
 
 impl Store {
