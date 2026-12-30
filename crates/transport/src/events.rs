@@ -10,6 +10,24 @@ use uuid::Uuid;
 
 pub use crate::headers::{RequestHeaders, ResponseHeaders};
 
+/// The provider protocol assigned to a listener. Forwarding does not read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    OpenAi,
+    Anthropic,
+    Raw,
+}
+
+impl Protocol {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Raw => "raw",
+        }
+    }
+}
+
 pub struct TransportEvent {
     pub exchange_id: Uuid,
     pub sequence: u64,
@@ -19,6 +37,7 @@ pub struct TransportEvent {
 
 pub enum EventKind {
     RequestStarted {
+        protocol: Protocol,
         connection_id: Uuid,
         headers: RequestHeaders,
         method: Method,

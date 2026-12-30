@@ -7,6 +7,8 @@ pub struct RequestHeaders {
     pub user_agent: Option<String>,
     pub sdk_fingerprint: Option<String>,
     pub retry_count: Option<i64>,
+    pub anthropic_version: Option<String>,
+    pub anthropic_beta: Vec<String>,
 }
 
 pub struct ResponseHeaders {
@@ -27,8 +29,9 @@ impl RequestHeaders {
     pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
         // Request observation precedes removal of connection-specific fields.
         let nominated: Vec<_> = connection_tokens(headers).collect();
+        let removed = |name: &str| nominated.iter().any(|field| field == name);
         let selected = |name: &str| {
-            if nominated.iter().any(|field| field == name) {
+            if removed(name) {
                 return None;
             }
             value(headers, name)
@@ -59,11 +62,25 @@ impl RequestHeaders {
         })
         .collect::<Vec<_>>();
 
+        let anthropic_beta = if removed("anthropic-beta") {
+            vec![]
+        } else {
+            headers
+                .get_all("anthropic-beta")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+
         Self {
             session_headers,
             user_agent: selected("user-agent").map(str::to_owned),
             sdk_fingerprint: (!fingerprint.is_empty()).then(|| fingerprint.join("; ")),
             retry_count: selected("x-stainless-retry-count").and_then(|v| v.trim().parse().ok()),
+            anthropic_version: selected("anthropic-version").map(str::to_owned),
+            anthropic_beta,
         }
     }
 }
@@ -122,5 +139,26 @@ mod tests {
         assert_eq!(provider_id(&headers).as_deref(), Some("second"));
         headers.insert("x-mm-request-id", "".parse().unwrap());
         assert_eq!(provider_id(&headers).as_deref(), Some("third"));
+    }
+
+    #[test]
+    fn anthropic_headers_keep_beta_order_and_skip_connection_fields() {
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+        for beta in ["second,third", "", "first"] {
+            headers.append("anthropic-beta", beta.parse().unwrap());
+        }
+        headers.insert("x-api-key", "secret".parse().unwrap());
+        let request = RequestHeaders::from_headers(&headers);
+        assert_eq!(request.anthropic_version.as_deref(), Some("2023-06-01"));
+        assert_eq!(request.anthropic_beta, ["second,third", "first"]);
+
+        headers.insert(
+            "connection",
+            "anthropic-version, anthropic-beta".parse().unwrap(),
+        );
+        let request = RequestHeaders::from_headers(&headers);
+        assert_eq!(request.anthropic_version, None);
+        assert!(request.anthropic_beta.is_empty());
     }
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, ensure};
 use http::uri::Authority;
 use threadline_store::ConversationStore;
-use threadline_transport::events::{EventReceiver, TransportEvents};
+use threadline_transport::events::{EventReceiver, Protocol, TransportEvents};
 use threadline_transport::{Upstream, prepare_with_events};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -15,10 +15,11 @@ use tokio::task::JoinSet;
 pub(super) struct Route {
     listen: Authority,
     upstream: Upstream,
+    protocol: Protocol,
 }
 
 impl Route {
-    pub(super) fn parse(value: &str) -> Result<Self> {
+    pub(super) fn parse(protocol: Protocol, value: &str) -> Result<Self> {
         let (listen, upstream) = value
             .split_once('=')
             .context("expected '=' between the listener address and destination URL")?;
@@ -34,6 +35,7 @@ impl Route {
         Ok(Self {
             listen,
             upstream: upstream.parse()?,
+            protocol,
         })
     }
 }
@@ -43,8 +45,8 @@ pub(super) fn routes(specs: &[String], recording: bool) -> Result<Vec<Route>> {
     let mut listeners = HashSet::new();
     for (index, spec) in specs.iter().enumerate() {
         let position = index + 1;
-        let value = match spec.split_once('=') {
-            Some(("openai", route)) => route,
+        let (protocol, value) = match spec.split_once('=') {
+            Some(("openai", route)) => (Protocol::OpenAi, route),
             _ if recording => {
                 anyhow::bail!("route {position}: recording requires openai=LISTEN=URL")
             }
@@ -52,9 +54,9 @@ pub(super) fn routes(specs: &[String], recording: bool) -> Result<Vec<Route>> {
             Some((prefix, _)) if !prefix.contains(':') => anyhow::bail!(
                 "route {position}: expected [openai=]LISTEN=URL with LISTEN as HOST:PORT"
             ),
-            _ => spec,
+            _ => (Protocol::Raw, spec.as_str()),
         };
-        let route = Route::parse(value).with_context(|| format!("route {position}"))?;
+        let route = Route::parse(protocol, value).with_context(|| format!("route {position}"))?;
         let listener = &route.listen;
         let port = listener.port_u16().expect("validated listener port");
         ensure!(
@@ -144,6 +146,7 @@ async fn serve_routes(
         let server = prepare_with_events(
             listener,
             route.upstream,
+            route.protocol,
             async move {
                 let _ = stopped.await;
             },

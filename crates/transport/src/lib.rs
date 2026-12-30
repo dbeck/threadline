@@ -10,7 +10,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use events::{Failure, TransportEvents};
+use events::{Failure, Protocol, TransportEvents};
 use exchange::ConnectionEvents;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -24,10 +24,11 @@ use forward::Forwarder;
 pub async fn serve_with_events(
     listener: TcpListener,
     upstream: Upstream,
+    protocol: Protocol,
     shutdown: impl Future<Output = ()>,
     transport_events: TransportEvents,
 ) -> Result<()> {
-    prepare_with_events(listener, upstream, shutdown, transport_events)?.await
+    prepare_with_events(listener, upstream, protocol, shutdown, transport_events)?.await
 }
 
 /// Builds the HTTP client now, including TLS setup. The returned future
@@ -35,6 +36,7 @@ pub async fn serve_with_events(
 pub fn prepare_with_events(
     listener: TcpListener,
     upstream: Upstream,
+    protocol: Protocol,
     shutdown: impl Future<Output = ()>,
     transport_events: TransportEvents,
 ) -> Result<impl Future<Output = Result<()>>> {
@@ -42,6 +44,7 @@ pub fn prepare_with_events(
     Ok(serve_connections(
         listener,
         forwarder,
+        protocol,
         shutdown,
         Duration::from_secs(30),
         transport_events,
@@ -51,6 +54,7 @@ pub fn prepare_with_events(
 async fn serve_connections(
     listener: TcpListener,
     forwarder: Forwarder,
+    protocol: Protocol,
     shutdown: impl Future<Output = ()>,
     grace: Duration,
     transport_events: TransportEvents,
@@ -65,7 +69,7 @@ async fn serve_connections(
             Some(result) = connections.join_next(), if !connections.is_empty() => { result?; }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let events = ConnectionEvents::new(transport_events.clone());
+                let events = ConnectionEvents::new(protocol, transport_events.clone());
                 connections.spawn(handle(stream, forwarder.clone(), drain.subscribe(), events));
             }
         }
@@ -137,6 +141,7 @@ mod tests {
             let server = tokio::spawn(serve_connections(
                 listener,
                 client,
+                Protocol::OpenAi,
                 async {
                     let _ = stopped.await;
                 },
@@ -190,6 +195,7 @@ mod tests {
             let server = tokio::spawn(serve_connections(
                 listener,
                 client,
+                Protocol::OpenAi,
                 async {
                     let _ = stopped.await;
                 },

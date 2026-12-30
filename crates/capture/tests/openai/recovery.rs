@@ -164,7 +164,7 @@ fn restart_after_committed_calls_preserves_parents_and_reports_interruption_once
 fn either_write_failure_rolls_back_calls_sections_and_raw_bytes() -> Result<()> {
     for table in ["event", "parsed_change"] {
         let (_dir, mut writer, db) = store()?;
-        let mut capture = OpenAiCapture::new(&mut writer).with_raw();
+        let mut capture = ExchangeCapture::new(&mut writer).with_raw();
         let events = Reply::sse(PARALLEL.as_bytes()).events(A, PROMPT);
         for e in &events[..4] {
             capture.apply(e)?;

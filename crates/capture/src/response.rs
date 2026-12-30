@@ -4,10 +4,10 @@ use threadline_store::ContentWriter;
 use threadline_store::conversation::{ParsedCapture, ParsedEvent, ResponseOutcome, Section};
 use threadline_transport::events::{ContentHeaders, ResponseHeaders};
 
-use super::completion::Completion;
-use super::sse::SseParser;
-use super::{DecodedBody, unparsed};
 use crate::decode::ContentEncoding;
+use crate::exchange::{DecodedBody, unparsed};
+use crate::openai::completion::Completion;
+use crate::sse::SseParser;
 
 pub(super) struct Response {
     decoder: Option<Box<dyn ContentWriter>>,

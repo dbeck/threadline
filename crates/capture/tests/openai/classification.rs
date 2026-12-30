@@ -229,7 +229,7 @@ fn early(
     body: &[u8],
     abandon: bool,
 ) -> Result<()> {
-    let parser = OpenAiCapture::new(writer);
+    let parser = ExchangeCapture::new(writer);
     let mut parser = if raw { parser.with_raw() } else { parser };
     let split = body.len() / 2;
     let mut reply = response_chunk(A, 3, 0, PARALLEL.as_bytes());
@@ -390,7 +390,7 @@ fn early_response_errors_are_published_only_for_chat() -> Result<()> {
         for coding in ["unsupported", "identity"] {
             for (body, abandon) in [(PROMPT, false), (PROMPT, true), (b"{}", false)] {
                 let (_dir, mut writer, db) = store()?;
-                let parser = OpenAiCapture::new(&mut writer);
+                let parser = ExchangeCapture::new(&mut writer);
                 let mut parser = if raw { parser.with_raw() } else { parser };
                 let invalid = b"data: broken\n\n";
                 for e in [
@@ -450,7 +450,7 @@ fn retrying_a_metadata_exchange_returns_the_original_positions() -> Result<()> {
             start(A, "/embeddings", "identity")
         };
         let submit = |writer: &mut ConversationStore| -> Result<()> {
-            let mut parser = OpenAiCapture::new(writer);
+            let mut parser = ExchangeCapture::new(writer);
             let mut positions = Vec::new();
             for event in &events {
                 let (position, updates) = parser.apply(event)?;
@@ -467,6 +467,46 @@ fn retrying_a_metadata_exchange_returns_the_original_positions() -> Result<()> {
         writer.close()?;
         let mut reopened = ConversationStore::open(dir.path())?;
         submit(&mut reopened)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn other_protocols_retain_metadata_and_their_headers() -> Result<()> {
+    for protocol in [Protocol::Anthropic, Protocol::Raw] {
+        for raw in [false, true] {
+            let (_dir, mut writer, db) = store()?;
+            let mut events = Reply::json(b"{}").events(A, PROMPT);
+            let EventKind::RequestStarted {
+                protocol: assigned,
+                headers,
+                ..
+            } = &mut events[0].kind
+            else {
+                unreachable!()
+            };
+            *assigned = protocol;
+            headers.anthropic_version = Some("2023-06-01".into());
+            headers.anthropic_beta = vec!["second".into(), "first".into()];
+            assert!(send(&mut writer, raw, events)?.is_empty());
+            assert!(
+                matches!(&recorded(&db, A)[0], ParsedEvent::ExchangeStarted {
+                    protocol: name, anthropic_version: Some(version), anthropic_beta, ..
+                } if name == protocol.name() && version == "2023-06-01"
+                    && *anthropic_beta == ["second", "first"])
+            );
+            no_conversation(&db, raw);
+            if raw {
+                let payload: String = db.query_row(
+                    "SELECT payload FROM event WHERE type='raw_request_started'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let payload: Value = serde_json::from_str(&payload)?;
+                assert_eq!(payload["anthropic_version"], "2023-06-01");
+                assert_eq!(payload["anthropic_beta"], json!(["second", "first"]));
+            }
+        }
     }
     Ok(())
 }

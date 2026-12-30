@@ -116,7 +116,8 @@ with a top-level `messages` field. It interprets all traffic as OpenAI, so
 messages in another provider's format can be stored incomplete. Model
 discovery, embeddings, file uploads and token counting leave metadata only
 unless `--raw` is given. The recorder keeps the connection ID, method, path without query, session
-identity, User-Agent, SDK fingerprint and retry count. It also records
+identity, User-Agent, SDK fingerprint, retry count and any `anthropic-version`
+and `anthropic-beta` headers. It also records
 upload completeness, status, streaming flag, response content encoding,
 provider and load-balancer request IDs, provider receive time, byte counts,
 duration and any failure cause. Requests on the same client socket share a

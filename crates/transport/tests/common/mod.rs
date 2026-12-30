@@ -25,6 +25,7 @@ pub async fn start(upstream: SocketAddr) -> Result<Proxy> {
     let task = tokio::spawn(threadline_transport::serve_with_events(
         listener,
         url,
+        threadline_transport::events::Protocol::Raw,
         async {
             let _ = stopped.await;
         },

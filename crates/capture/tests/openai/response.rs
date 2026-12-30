@@ -130,7 +130,7 @@ fn send(
     raw: bool,
     events: Vec<TransportEvent>,
 ) -> Result<Vec<ModelEvent>> {
-    let capture = OpenAiCapture::new(writer);
+    let capture = ExchangeCapture::new(writer);
     let mut capture = if raw { capture.with_raw() } else { capture };
     let mut notifications = Vec::new();
     for event in events {

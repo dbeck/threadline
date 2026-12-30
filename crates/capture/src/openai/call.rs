@@ -3,7 +3,7 @@ use serde_json::Value;
 use threadline_store::canonical::call;
 use threadline_store::conversation::{Call, ParsedCapture};
 
-use super::Fields;
+use crate::fields::Fields;
 
 #[derive(Deserialize)]
 pub(super) struct ToolCallDraft {

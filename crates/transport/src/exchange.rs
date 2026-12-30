@@ -7,20 +7,22 @@ use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use crate::events::{
-    BodySummary, ContentHeaders, EventKind, EventQueue, Failure, RequestHeaders, ResponseHeaders,
-    TransportEvent, TransportEvents,
+    BodySummary, ContentHeaders, EventKind, EventQueue, Failure, Protocol, RequestHeaders,
+    ResponseHeaders, TransportEvent, TransportEvents,
 };
 
 pub(crate) struct ConnectionEvents {
     id: Uuid,
+    protocol: Protocol,
     transport_events: TransportEvents,
     active: Mutex<Vec<Exchange>>,
 }
 
 impl ConnectionEvents {
-    pub fn new(transport_events: TransportEvents) -> Self {
+    pub fn new(protocol: Protocol, transport_events: TransportEvents) -> Self {
         Self {
             id: Uuid::now_v7(),
+            protocol,
             transport_events,
             active: Mutex::default(),
         }
@@ -56,6 +58,7 @@ impl ConnectionEvents {
             },
         };
         let started = EventKind::RequestStarted {
+            protocol: self.protocol,
             connection_id: self.id,
             headers: RequestHeaders::from_headers(request.headers()),
             method: request.method().clone(),
@@ -290,7 +293,7 @@ mod tests {
         for terminals in [1, 2] {
             let transport_events = TransportEvents::default();
             let reader = transport_events.subscribe(1, terminals)?;
-            let connection = ConnectionEvents::new(transport_events.clone());
+            let connection = ConnectionEvents::new(Protocol::OpenAi, transport_events.clone());
             let request = Request::new(Full::new(Bytes::new()));
             let first = connection.start(&request).await.unwrap();
             let mut waiting = Box::pin(connection.start(&request));
@@ -323,7 +326,7 @@ mod tests {
     async fn a_recorded_body_error_survives_cleanup_and_keeps_its_prefix() -> anyhow::Result<()> {
         let transport_events = TransportEvents::default();
         let mut reader = transport_events.subscribe(4, 1)?;
-        let connection = ConnectionEvents::new(transport_events);
+        let connection = ConnectionEvents::new(Protocol::OpenAi, transport_events);
         let req = Request::new(Full::new(Bytes::from_static(b"abc")));
         let exchange = connection.start(&req).await.unwrap();
         let credit = exchange.queue.ordinary.clone().acquire_owned().await?;

@@ -67,7 +67,7 @@ fn done_cannot_commit_a_generation_before_the_gzip_checksum_is_verified() -> Res
         }
         .events(A, RETRY_PROMPT);
         let terminal = events.pop().unwrap();
-        let mut parser = OpenAiCapture::new(&mut writer);
+        let mut parser = ExchangeCapture::new(&mut writer);
         for event in events {
             parser.apply(&event)?;
             assert!(
@@ -230,7 +230,7 @@ fn disconnect_before_and_after_done_consumes_each_section_once() -> Result<()> {
         };
         let mut events = reply.events(A, RETRY_PROMPT);
         let end = events.pop().unwrap();
-        let mut parser = OpenAiCapture::new(&mut writer);
+        let mut parser = ExchangeCapture::new(&mut writer);
         for event in events {
             parser.apply(&event)?;
         }
@@ -339,7 +339,7 @@ fn early_responses_wait_for_the_upload_or_its_abandonment() -> Result<()> {
     let request = encoding::encode("gzip", PROMPT);
     for (abandon, raw) in [(true, false), (false, false), (true, true), (false, true)] {
         let (_dir, mut writer, db) = store()?;
-        let parser = OpenAiCapture::new(&mut writer);
+        let parser = ExchangeCapture::new(&mut writer);
         let mut parser = if raw { parser.with_raw() } else { parser };
         let split = request.len() / 2;
         for e in [

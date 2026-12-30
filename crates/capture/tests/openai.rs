@@ -10,10 +10,12 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
-use threadline_capture::OpenAiCapture;
+use threadline_capture::ExchangeCapture;
 use threadline_store::conversation::{ParsedEvent, Request};
 use threadline_store::{ConversationStore, verify};
-use threadline_transport::events::{ContentHeaders, EventKind, RequestHeaders, TransportEvent};
+use threadline_transport::events::{
+    ContentHeaders, EventKind, Protocol, RequestHeaders, TransportEvent,
+};
 use uuid::Uuid;
 
 const A: Uuid = Uuid::from_u128(0x01930000000070008000000000000001);
@@ -36,12 +38,15 @@ fn start(id: Uuid, path: &str, coding: &str) -> TransportEvent {
         id,
         0,
         EventKind::RequestStarted {
+            protocol: Protocol::OpenAi,
             connection_id: CONNECTION,
             headers: RequestHeaders {
                 session_headers: vec![],
                 user_agent: Some("client".into()),
                 sdk_fingerprint: Some("sdk".into()),
                 retry_count: Some(2),
+                anthropic_version: None,
+                anthropic_beta: vec![],
             },
             method: "POST".parse().unwrap(),
             path: Some(path.into()),
@@ -139,7 +144,7 @@ fn parsed_only_keeps_ordered_history_and_scoped_sanitized_content() -> Result<()
             {"role":"tool","tool_call_id":"c2","content":"ok"}
         ]
     }).to_string();
-    let mut parser = OpenAiCapture::new(&mut writer);
+    let mut parser = ExchangeCapture::new(&mut writer);
     assert_eq!(parser.apply(&start(A, CHAT, "identity"))?.0, Some(1));
     assert_eq!(
         parser.apply(&chunk(A, 1, 0, body.as_bytes()))?,
@@ -243,7 +248,7 @@ fn interleaved_uploads_follow_receiver_order_and_resolve_identity_in_the_writer(
         ("x-session-id", "lower".into()),
         ("session_id", "preferred".into()),
     ];
-    let mut parser = OpenAiCapture::new(&mut writer);
+    let mut parser = ExchangeCapture::new(&mut writer);
     parser.apply(&start(A, CHAT, "gzip"))?;
     parser.apply(&chunk(A, 1, 0, &compressed[..7]))?;
     parser.apply(&second)?;
@@ -326,7 +331,7 @@ fn markers_apply_only_to_plain_text_and_opaque_parts_keep_their_bytes() -> Resul
         {{"role":"user","content":"quote `<summary>not a block</summary>` <think>not reasoning</think>"}}
     ]}}"#
     );
-    let mut parser = OpenAiCapture::new(&mut writer);
+    let mut parser = ExchangeCapture::new(&mut writer);
     parser.apply(&start(A, CHAT, "identity"))?;
     parser.apply(&chunk(A, 1, 0, body.as_bytes()))?;
     parser.apply(&complete(A, 2, body.len()))?;
@@ -383,7 +388,7 @@ fn invalid_uploads_keep_one_bounded_issue_and_no_partial_content() -> Result<()>
         ("gzip", truncated.as_slice()),
     ] {
         let (_dir, mut writer, db) = store()?;
-        let mut parser = OpenAiCapture::new(&mut writer);
+        let mut parser = ExchangeCapture::new(&mut writer);
         parser.apply(&start(A, CHAT, coding))?;
         let offset = body.len() / 2;
         parser.apply(&chunk(A, 1, 0, &body[..offset]))?;
@@ -424,7 +429,7 @@ fn token_counting_keeps_metadata_even_with_an_unsupported_encoding() -> Result<(
     let body = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
     for raw in [false, true] {
         let (_dir, mut writer, db) = store()?;
-        let parser = OpenAiCapture::new(&mut writer);
+        let parser = ExchangeCapture::new(&mut writer);
         let mut parser = if raw { parser.with_raw() } else { parser };
         for event in [
             start(A, "/v1/messages/count_tokens?secret", "unknown"),
@@ -454,7 +459,7 @@ fn token_counting_keeps_metadata_even_with_an_unsupported_encoding() -> Result<(
 fn optional_raw_writes_keep_original_bytes_and_share_the_parsed_source() -> Result<()> {
     let (dir, mut writer, db) = store()?;
     let body = r#"{"messages":[{"role":"user","content":"hi"}],"mcp_servers":[{"authorization_token":"secret"}]}"#;
-    let mut parser = OpenAiCapture::new(&mut writer).with_raw();
+    let mut parser = ExchangeCapture::new(&mut writer).with_raw();
     parser.apply(&start(A, CHAT, "identity"))?;
     assert_eq!(
         parser.apply(&chunk(A, 1, 0, body.as_bytes()))?,
@@ -498,7 +503,7 @@ fn raw_insert_failure_rolls_back_parsed_evidence_and_stops_the_writer() -> Resul
         BEGIN SELECT RAISE(ABORT,'raw write failed'); END;",
     )?;
     let body = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
-    let mut parser = OpenAiCapture::new(&mut writer).with_raw();
+    let mut parser = ExchangeCapture::new(&mut writer).with_raw();
     parser.apply(&start(A, CHAT, "identity"))?;
     parser.apply(&chunk(A, 1, 0, body))?;
     let error = parser.apply(&complete(A, 2, body.len())).unwrap_err();

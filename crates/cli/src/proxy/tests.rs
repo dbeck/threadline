@@ -9,7 +9,7 @@ use tokio::time::timeout;
 async fn a_writer_panic_fails_capture_and_releases_the_store() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().to_owned();
-    let route = Route::parse("127.0.0.1:0=http://localhost:1")?;
+    let route = Route::parse(Protocol::Raw, "127.0.0.1:0=http://localhost:1")?;
     let result = timeout(
         Duration::from_secs(5),
         capture(
@@ -67,8 +67,11 @@ async fn a_later_bind_or_tls_error_releases_every_listener_and_the_store() -> Re
         let path = root.path().to_owned();
         let first = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
         let routes = vec![
-            Route::parse(&format!("{first}=http://{}", origin.local_addr()?))?,
-            Route::parse(&last)?,
+            Route::parse(
+                Protocol::Raw,
+                &format!("{first}=http://{}", origin.local_addr()?),
+            )?,
+            Route::parse(Protocol::Raw, &last)?,
         ];
         let error = capture(
             routes,
@@ -110,6 +113,7 @@ async fn fail_listener(failure: &'static str) -> Result<()> {
     let sibling = prepare_with_events(
         listener,
         format!("http://{}", origin.local_addr()?).parse()?,
+        Protocol::Raw,
         async { stopped.await.unwrap() },
         TransportEvents::default(),
     )?;
@@ -195,10 +199,10 @@ async fn fail_writer(draining: bool, panic: bool) -> Result<()> {
     let addresses = [first.local_addr()?, second.local_addr()?];
     let mut routes = Vec::new();
     for address in addresses {
-        routes.push(Route::parse(&format!(
-            "{address}=http://{}",
-            origin.local_addr()?
-        ))?);
+        routes.push(Route::parse(
+            Protocol::Raw,
+            &format!("{address}=http://{}", origin.local_addr()?),
+        )?);
     }
     drop((first, second));
     let (ready, listening) = oneshot::channel();

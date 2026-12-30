@@ -1,7 +1,12 @@
 pub mod decode;
+mod exchange;
+mod fields;
 mod openai;
+mod response;
+mod sse;
+mod text;
 
-pub use openai::OpenAiCapture;
+pub use exchange::ExchangeCapture;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,7 +23,7 @@ pub fn record(
     mut store: ConversationStore,
     retain_raw: bool,
 ) -> Result<()> {
-    let mut capture = OpenAiCapture::new(&mut store);
+    let mut capture = ExchangeCapture::new(&mut store);
     if retain_raw {
         capture = capture.with_raw();
     }
@@ -101,6 +106,7 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
             method,
             path,
             content_headers,
+            ..
         } => (
             raw::REQUEST_STARTED,
             json!({
@@ -112,6 +118,8 @@ fn event_record(event: &TransportEvent) -> Result<EventRecord<'_>> {
                 "user_agent": headers.user_agent,
                 "sdk_fingerprint": headers.sdk_fingerprint,
                 "retry_count": headers.retry_count,
+                "anthropic_version": headers.anthropic_version,
+                "anthropic_beta": headers.anthropic_beta,
             }),
             None,
         ),

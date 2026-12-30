@@ -3,12 +3,20 @@ use anyhow::{Context, Result};
 use hyper::StatusCode;
 use std::net::SocketAddr;
 use threadline_transport::events::{
-    BodySummary, EventKind, EventReceiver, Failure, TransportEvent, TransportEvents,
+    BodySummary, EventKind, EventReceiver, Failure, Protocol, TransportEvent, TransportEvents,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 
 async fn start_with_events(origin: SocketAddr, transport_events: TransportEvents) -> Result<Proxy> {
+    start_with_protocol(origin, Protocol::OpenAi, transport_events).await
+}
+
+async fn start_with_protocol(
+    origin: SocketAddr,
+    protocol: Protocol,
+    transport_events: TransportEvents,
+) -> Result<Proxy> {
     let socket = listener().await?;
     let addr = socket.local_addr()?;
     let (shutdown, stopped) = oneshot::channel();
@@ -16,6 +24,7 @@ async fn start_with_events(origin: SocketAddr, transport_events: TransportEvents
     let task = tokio::spawn(threadline_transport::serve_with_events(
         socket,
         upstream,
+        protocol,
         async {
             let _ = stopped.await;
         },
@@ -648,6 +657,52 @@ async fn disconnect_cancels_a_backpressured_response_body() -> Result<()> {
             cause: Failure::DownstreamCancelled, provider_status: Some(StatusCode::OK), body, ..
         } if body.response_bytes == 1));
         assert!(reader.recv().await.is_none());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn concurrent_listeners_report_their_own_protocol() -> Result<()> {
+    bounded(async {
+        let origin = listener().await?;
+        let events = TransportEvents::default();
+        let mut reader = events.subscribe(16, 4)?;
+        let address = origin.local_addr()?;
+        let openai = start_with_protocol(address, Protocol::OpenAi, events.clone()).await?;
+        let anthropic = start_with_protocol(address, Protocol::Anthropic, events).await?;
+        let mut clients = Vec::new();
+        for (proxy, path) in [
+            (&openai, "/openai/1"),
+            (&anthropic, "/anthropic/1"),
+            (&openai, "/openai/2"),
+            (&anthropic, "/anthropic/2"),
+        ] {
+            let wire = format!("GET {path} HTTP/1.1\r\nHost: local\r\n\r\n");
+            clients.push(request(proxy.addr, wire.as_bytes()).await?);
+        }
+        let mut seen = Vec::new();
+        while seen.len() < 4 {
+            if let EventKind::RequestStarted {
+                protocol,
+                path: Some(path),
+                ..
+            } = next(&mut reader).await?.kind
+            {
+                assert!(path.starts_with(&format!("/{}/", protocol.name())));
+                seen.push(path);
+            }
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            ["/anthropic/1", "/anthropic/2", "/openai/1", "/openai/2"]
+        );
+        drop(clients);
+        for proxy in [openai, anthropic] {
+            proxy.shutdown.send(()).unwrap();
+            proxy.task.await??;
+        }
         Ok(())
     })
     .await

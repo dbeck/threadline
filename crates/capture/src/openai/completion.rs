@@ -3,7 +3,9 @@ use serde_json::Value;
 use threadline_store::canonical::canonical;
 use threadline_store::conversation::{ParsedCapture, ParsedEvent, Section, Usage};
 
-use super::{Fields, call::ToolCallDraft, store_extras, text::InlineSplitter};
+use super::call::ToolCallDraft;
+use crate::fields::{Fields, count, detail, store_extras};
+use crate::text::InlineSplitter;
 
 #[derive(Deserialize)]
 struct Frame {
@@ -50,7 +52,7 @@ enum Item {
 }
 
 #[derive(Default)]
-pub(super) struct Completion {
+pub(crate) struct Completion {
     items: Vec<Item>,
     inline: InlineSplitter,
     pub id: Option<String>,
@@ -301,31 +303,4 @@ impl Completion {
         };
         (usage != Usage::default()).then_some(usage)
     }
-}
-
-fn count(frames: &mut [Fields], name: &str) -> Option<i64> {
-    frames
-        .iter_mut()
-        .filter_map(|fields| take_count(fields, name))
-        .last()
-}
-
-fn take_count(fields: &mut Fields, name: &str) -> Option<i64> {
-    let count = fields.get(name)?.as_i64()?;
-    fields.remove(name);
-    Some(count)
-}
-
-fn detail(frames: &mut [Fields], key: &str, name: &str) -> Option<i64> {
-    frames
-        .iter_mut()
-        .filter_map(|fields| {
-            let nested = fields.get_mut(key)?.as_object_mut()?;
-            let value = take_count(nested, name);
-            if nested.is_empty() {
-                fields.remove(key);
-            }
-            value
-        })
-        .last()
 }

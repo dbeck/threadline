@@ -542,7 +542,7 @@ async fn paused_capture_applies_backpressure_and_resumes_without_a_gap() -> Resu
 }
 
 async fn pause_and_resume_capture() -> Result<()> {
-    use threadline_transport::events::TransportEvents;
+    use threadline_transport::events::{Protocol, TransportEvents};
     use tokio::sync::oneshot;
     let root = tempfile::tempdir()?;
     let store = ConversationStore::open(root.path())?;
@@ -560,6 +560,7 @@ async fn pause_and_resume_capture() -> Result<()> {
     let server = tokio::spawn(threadline_transport::serve_with_events(
         listener,
         format!("http://{}", origin.local_addr()?).parse()?,
+        Protocol::OpenAi,
         async {
             let _ = stopped.await;
         },

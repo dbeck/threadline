@@ -5,7 +5,9 @@ use threadline_store::conversation::{
     Block, HarnessIdentity, ParsedCapture, Request, RequestMessage, Run,
 };
 
-use super::{Fields, call::ToolCallDraft, store_extras, store_fields, text};
+use super::call::ToolCallDraft;
+use crate::fields::{Fields, sanitize_request, store_extras, store_fields};
+use crate::text;
 
 #[derive(Deserialize)]
 struct OpenAiRequest {
@@ -28,17 +30,7 @@ struct OpenAiMessage {
     fields: Fields,
 }
 
-fn sanitize_request(fields: &mut Fields) {
-    if let Some(Value::Array(servers)) = fields.get_mut("mcp_servers") {
-        for server in servers {
-            if let Some(token) = server.get_mut("authorization_token") {
-                *token = Value::String("[REDACTED]".into());
-            }
-        }
-    }
-}
-
-pub(super) fn split(
+pub(crate) fn split(
     body: Vec<u8>,
     capture: &mut ParsedCapture,
 ) -> Option<(Request, Option<HarnessIdentity>)> {
