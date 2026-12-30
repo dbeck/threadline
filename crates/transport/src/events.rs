@@ -13,6 +13,7 @@ pub use crate::headers::{RequestHeaders, ResponseHeaders};
 /// The provider protocol assigned to a listener. Forwarding does not read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
+    Auto,
     OpenAi,
     Anthropic,
     Raw,
@@ -21,9 +22,25 @@ pub enum Protocol {
 impl Protocol {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::Raw => "raw",
+        }
+    }
+
+    /// The protocol of an exchange with this path, which has no query string.
+    /// Token counting is raw under every protocol, because it repeats a
+    /// conversation without continuing it.
+    pub fn select(self, path: &str) -> Self {
+        if path.ends_with("/messages/count_tokens") {
+            return Self::Raw;
+        }
+        match self {
+            Self::Auto if path.ends_with("/chat/completions") => Self::OpenAi,
+            Self::Auto if path.ends_with("/v1/messages") => Self::Anthropic,
+            Self::Auto => Self::Raw,
+            selected => selected,
         }
     }
 }
@@ -239,6 +256,44 @@ impl EventQueue {
         };
         if let Err(mpsc::error::TrySendError::Full(_)) = self.sender.try_send(entry) {
             unreachable!("queue capacity covers all issued credits");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Protocol::{self, *};
+
+    #[test]
+    fn only_auto_selects_by_the_end_of_the_path() {
+        for (path, selected) in [
+            ("/v1/chat/completions", OpenAi),
+            ("/chat/completions", OpenAi),
+            ("/api/v1/chat/completions", OpenAi),
+            ("/v1/messages", Anthropic),
+            ("/api/v1/messages", Anthropic),
+            ("/messages", Raw),
+            ("/v1/messages/batches", Raw),
+            ("/v1/chat/completions/one", Raw),
+            ("/v1/completions", Raw),
+            ("/v1/responses", Raw),
+            ("/v1/models", Raw),
+            ("/", Raw),
+            ("", Raw),
+        ] {
+            assert_eq!(Auto.select(path), selected, "{path}");
+            for protocol in [OpenAi, Anthropic, Raw] {
+                assert_eq!(protocol.select(path), protocol, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn token_counting_is_raw_under_every_protocol() {
+        for protocol in [Auto, OpenAi, Anthropic, Raw] {
+            for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
+                assert_eq!(protocol.select(path), Protocol::Raw, "{path}");
+            }
         }
     }
 }

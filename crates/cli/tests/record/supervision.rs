@@ -14,7 +14,7 @@ async fn usage_errors_leave_the_store_and_listener_untouched() -> Result<()> {
     let args = ["proxy", "--route", &route];
     let missing = Command::new(BIN).args(args).arg("--raw").output().await?;
     assert_error(missing, 2, "--raw requires --store");
-    for prefix in ["=", "auto=", "raw=", "unknown=", "Anthropic="] {
+    for prefix in ["=", "unknown=", "Anthropic="] {
         let route = format!("{prefix}{base}");
         let forward = Command::new(BIN)
             .args(["proxy", "--route", &route])
@@ -24,15 +24,7 @@ async fn usage_errors_leave_the_store_and_listener_untouched() -> Result<()> {
         assert_error(
             cli(&root, &["proxy", "--route", &route]),
             2,
-            "recording requires openai=LISTEN=URL or anthropic=LISTEN=URL",
-        );
-        assert!(!root.exists());
-    }
-    for route in [&base, &format!("{base}:openai")] {
-        assert_error(
-            cli(&root, &["proxy", "--route", route]),
-            2,
-            "recording requires openai=LISTEN=URL or anthropic=LISTEN=URL",
+            "expected [PROTOCOL=]LISTEN=URL",
         );
         assert!(!root.exists());
     }

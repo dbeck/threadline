@@ -23,10 +23,12 @@ enum Command {
     #[command(after_help = r"Example with a local model server and the Anthropic API
 
   threadline proxy --store ./conversation \
-    --route openai=127.0.0.1:8787=http://127.0.0.1:11434 \
-    --route anthropic=127.0.0.1:8790=https://api.anthropic.com")]
+    --route 127.0.0.1:8787=http://127.0.0.1:11434 \
+    --route 127.0.0.1:8790=https://api.anthropic.com")]
     Proxy {
-        /// Repeat --route to serve several listeners. Recording requires the protocol openai or anthropic.
+        /// Repeat --route to serve several listeners. PROTOCOL is auto, openai, anthropic or raw.
+        /// The default auto selects OpenAI chat or Anthropic Messages by the request path.
+        /// raw records no conversations.
         #[arg(long = "route", required = true, value_name = "[PROTOCOL=]LISTEN=URL")]
         routes: Vec<String>,
         /// Retain transport events and original body bytes on every route. Requires --store.
@@ -222,7 +224,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             "--raw requires --store <DIR>",
         ),
         (Command::Proxy { routes, raw }, store) => {
-            let routes = proxy::routes(&routes, store.is_some())
+            let routes = proxy::routes(&routes)
                 .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, format!("{err:#}")));
             proxy::run(routes, store, raw)?;
             Ok(ExitCode::SUCCESS)

@@ -55,7 +55,8 @@ impl<'a> ExchangeCapture<'a> {
         {
             let path = path.as_deref().map(crate::without_query);
             let identity = identity(headers);
-            let kind = RequestKind::classify(*protocol, method.as_str(), path, content_headers);
+            let protocol = protocol.select(path.unwrap_or_default());
+            let kind = RequestKind::classify(protocol, method.as_str(), path, content_headers);
             capture.inputs.push(ParsedEvent::ExchangeStarted {
                 ts_us,
                 connection_id: Some(connection_id.to_string()),
@@ -80,7 +81,7 @@ impl<'a> ExchangeCapture<'a> {
                 id,
                 Exchange {
                     started_us: ts_us,
-                    protocol: *protocol,
+                    protocol,
                     method: method.to_string(),
                     identity,
                     kind,
@@ -123,9 +124,9 @@ impl RequestKind {
         let endpoint = match protocol {
             Protocol::OpenAi => "/chat/completions",
             Protocol::Anthropic => "/messages",
-            Protocol::Raw => return Self::Metadata,
+            Protocol::Raw | Protocol::Auto => return Self::Metadata,
         };
-        if method != "POST" || path.ends_with("/messages/count_tokens") {
+        if method != "POST" {
             return Self::Metadata;
         }
         if path.ends_with(endpoint) {

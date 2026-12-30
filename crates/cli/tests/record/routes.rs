@@ -7,7 +7,8 @@ fn help_shows_how_to_record_both_protocols() -> Result<()> {
         .output()?;
     let help = String::from_utf8(stdout(output))?;
     assert!(help.contains("Repeat --route"));
-    assert!(help.contains("--route openai=") && help.contains("--route anthropic="));
+    assert!(help.contains("PROTOCOL is auto, openai, anthropic or raw"));
+    assert!(help.contains("--route 127.0.0.1:8790=https://api.anthropic.com"));
     assert!(help.contains("every route"));
     assert!(help.contains("without --raw"));
     Ok(())
@@ -29,12 +30,12 @@ async fn rejects_invalid_routes_before_preparing_the_first_listener() -> Result<
         (
             &first,
             "127.0.0.1:0=http://localhost:2:openai",
-            "openai=LISTEN=URL",
+            "invalid upstream",
         ),
         (
             &first,
-            "auto=127.0.0.1:0=http://localhost:2",
-            "openai=LISTEN=URL",
+            "other=127.0.0.1:0=http://localhost:2",
+            "[PROTOCOL=]LISTEN=URL",
         ),
         (
             &first,
@@ -80,10 +81,15 @@ async fn forwards_every_route_without_creating_files() -> Result<()> {
             TcpListener::bind("127.0.0.1:0").await?,
             TcpListener::bind("127.0.0.1:0").await?,
             TcpListener::bind("127.0.0.1:0").await?,
+            TcpListener::bind("127.0.0.1:0").await?,
+            TcpListener::bind("127.0.0.1:0").await?,
         ];
         let mut cmd = Command::new(BIN);
         cmd.current_dir(dir.path()).arg("proxy");
-        for (protocol, origin) in ["", "openai=", "anthropic="].iter().zip(&origins) {
+        for (protocol, origin) in ["", "auto=", "openai=", "anthropic=", "raw="]
+            .iter()
+            .zip(&origins)
+        {
             let url = format!("http://{}", origin.local_addr()?);
             cmd.arg("--route")
                 .arg(format!("{protocol}127.0.0.1:0={url}"));
@@ -186,6 +192,50 @@ async fn overlapping_requests_reach_their_own_servers_and_share_one_store() -> R
         .await??;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_base_path_in_the_destination_does_not_select_the_protocol() -> Result<()> {
+    const REPLY: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant",
+        "content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"}"#;
+    timeout(Duration::from_secs(8), async {
+        for (route, selected, turns) in [("", "raw", 0), ("anthropic", "anthropic", 1)] {
+            let dir = tempdir()?;
+            let root = dir.path();
+            let origin = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/v1", origin.local_addr()?);
+            let proxy = Proxy::record_protocols(root, &[(route, url)], false).await?;
+            let client = send_request(
+                proxy.addresses[0],
+                "POST",
+                "/messages",
+                "application/json",
+                PROMPT,
+            )
+            .await?;
+            let mut upstream = BufReader::new(origin.accept().await?.0);
+            let head = headers(&mut upstream).await?;
+            assert!(head.starts_with("POST /v1/messages HTTP/1.1\r\n"), "{head}");
+            let mut forwarded = vec![0; PROMPT.len()];
+            upstream.read_exact(&mut forwarded).await?;
+            reply((client, upstream.into_inner()), REPLY).await?;
+            proxy.stop().await?;
+
+            let db = db(root)?;
+            let started: (String, String) = db.query_row(
+                "SELECT input.value ->> 'path', input.value ->> 'protocol'
+                 FROM parsed_change, json_each(inputs_json) input
+                 WHERE input.value ->> 'kind'='exchange_started'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(started, ("/messages".into(), selected.into()));
+            assert_eq!(count(&db, "turn WHERE status='completed'")?, turns);
+            assert_eq!(count(&db, "capture_issue")?, 0);
+        }
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]

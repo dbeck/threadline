@@ -37,19 +37,18 @@ have been sent, the client receives an incomplete response.
 
 ## Record conversations
 
-Add `--store DIR` to record what the proxy forwards. Each route then needs its
-protocol, as in `--route PROTOCOL=LISTEN=URL`. Use `openai` for servers with an
-OpenAI-compatible chat API and `anthropic` for the Anthropic Messages API. For
+Add `--store DIR` to record what the proxy forwards. Threadline recognizes
+OpenAI-compatible chat and the Anthropic Messages API by the request path. For
 example, to record a local server and the Anthropic API in the same store, run
 
 ```sh
 target/debug/threadline proxy --store ./conversation \
-  --route 'openai=127.0.0.1:8787=http://127.0.0.1:11434' \
-  --route 'anthropic=127.0.0.1:8790=https://api.anthropic.com'
+  --route '127.0.0.1:8787=http://127.0.0.1:11434' \
+  --route '127.0.0.1:8790=https://api.anthropic.com'
 ```
 
-Each `--route` tells Threadline to listen at `LISTEN` and forward requests
-received there to `URL`. To select a route, point your client's base URL at
+Each `--route LISTEN=URL` tells Threadline to listen at `LISTEN` and forward
+requests received there to `URL`. To select a route, point your client's base URL at
 that listener. For the routes above, that is `http://127.0.0.1:8787/v1` in an
 OpenAI client and `http://127.0.0.1:8790` in an Anthropic client. Claude Code
 reads it from `ANTHROPIC_BASE_URL`. If one model server becomes unavailable,
@@ -66,9 +65,27 @@ made with the same protocol. Clients that share a session identifier can end up
 in the same conversation. Use separate stores to isolate them. The store does
 not identify which server handled a request.
 
-Without `--store` the protocol prefix is optional and has no effect. Everything
-after the listener's `=` belongs to the destination URL, so a base path such as
-`/model=x:openai` is forwarded intact.
+To choose the protocol of a route yourself, put it first, as in
+`--route openai=LISTEN=URL`.
+
+| Protocol | Requests recorded as conversations |
+| --- | --- |
+| `auto`, the default | Paths that end in `/chat/completions` as OpenAI chat and paths that end in `/v1/messages` as Anthropic Messages |
+| `openai` | OpenAI chat at any path |
+| `anthropic` | Anthropic Messages at any path |
+| `raw` | None |
+
+Requests ending in `/messages/count_tokens` keep metadata only under every
+protocol.
+
+The path is the one the client sends, without the query. All other requests
+keep metadata only. Use `openai` or `anthropic` for a chat endpoint at an
+unusual path. The `raw` protocol is unrelated to the `--raw` option, which
+keeps the original bytes on every route. Without `--store` the protocol has no
+effect.
+
+Everything after the listener's `=` belongs to the destination URL, so a base
+path such as `/model=x:openai` is forwarded intact.
 
 Use an empty or missing directory for the first run. Reuse it to continue
 recording after a restart. Only one writer can open a store at a time.
@@ -114,21 +131,21 @@ order. Use the [exchange commands](#inspect-raw-exchanges) to read them.
 
 ### Other requests and capture issues
 
-On an `openai` route the recorder parses Chat Completions POSTs, and on an
-`anthropic` route Messages POSTs. Both accept custom JSON endpoints with a
-top-level `messages` field. The route alone decides how a request is read, so
-messages sent through a route of the other protocol can be stored incomplete.
-Model discovery, embeddings, file uploads and token counting leave metadata
-only unless `--raw` is given. The recorder keeps the connection ID, method,
-path without query, session identity, User-Agent, SDK fingerprint, retry count
-and any `anthropic-version` and `anthropic-beta` headers. It also records
-upload completeness, status, streaming flag, response content encoding,
-provider and load-balancer request IDs, provider receive time, byte counts,
-duration and any failure cause. Requests on the same client socket share a
-connection ID. The session identity is the first nonempty value from
-`session_id`, `x-client-request-id`, `x-session-affinity` or `x-session-id`, in
-that order, or `prompt_cache_key` from an OpenAI chat request body. Cookies and
-authorization headers are excluded.
+The recorder parses POST requests only. On `openai` and `anthropic` routes it
+also accepts custom JSON endpoints with a top-level `messages` field. The route
+then decides how a request is read, so messages sent through a route of the
+other protocol can be stored incomplete. Model discovery, embeddings, file
+uploads and token counting leave metadata only unless `--raw` is given. The
+recorder keeps the connection ID, method, path without query, session identity,
+User-Agent, SDK fingerprint, retry count and any `anthropic-version` and
+`anthropic-beta` headers. It also records upload completeness, status,
+streaming flag, response content encoding, provider and load-balancer request
+IDs, provider receive time, byte counts, duration and any failure cause.
+Requests on the same client socket share a connection ID. The session identity
+is the first nonempty value from `session_id`, `x-client-request-id`,
+`x-session-affinity` or `x-session-id`, in that order, or `prompt_cache_key`
+from an OpenAI chat request body. Cookies and authorization headers are
+excluded.
 
 Read `parsed_change.inputs_json` in `change_seq` order in
 `./conversation/store.db` for exchange metadata. The `capture_issue` table

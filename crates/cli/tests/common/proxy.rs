@@ -29,8 +29,9 @@ impl Proxy {
         let mut cmd = AsyncCommand::new(BIN);
         cmd.arg("proxy").arg("--store").arg(root);
         for (protocol, url) in routes {
+            let prefix = if protocol.is_empty() { "" } else { "=" };
             cmd.arg("--route")
-                .arg(format!("{protocol}=127.0.0.1:0={url}"));
+                .arg(format!("{protocol}{prefix}127.0.0.1:0={url}"));
         }
         if raw {
             cmd.arg("--raw");

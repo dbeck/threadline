@@ -519,3 +519,71 @@ async fn a_client_that_switches_protocols_does_not_join_an_equal_call() -> Resul
     })
     .await?
 }
+
+/// One conversation in both protocols, below a base path and with queries.
+/// `routes` names the listener of each protocol.
+async fn below_a_base_path(
+    protocols: &[&'static str],
+    routes: [usize; 2],
+    restart: bool,
+) -> Result<Run> {
+    let (run, mut proxy) = Run::start_protocols(tempdir()?, false, protocols).await?;
+    let [openai, anthropic] = routes;
+    let local = history("first");
+    for sent in [2, 4] {
+        let request = json!({"model":"test","stream":true,"messages":&local[..sent]}).to_string();
+        let path = "/api/v1/chat/completions?then=/v1/messages";
+        let stream = Stream::open_at(&run, &proxy, openai, path, &request, None).await?;
+        if sent == 2 {
+            stream.tool(&run, "first").await?;
+        } else {
+            stream.reply(&run, "done", "identity").await?;
+        }
+        if restart {
+            proxy = run.restart(proxy, false, false).await?;
+        }
+    }
+    let request = body(&[
+        user("first"),
+        assistant(json!([text("checking")[0], tool("call_1", "first")[2]])),
+        result("call_1", "result first"),
+        assistant(text("done")),
+        user("more"),
+    ])
+    .to_string();
+    let path = "/api/v1/messages?then=/messages/count_tokens";
+    let stream = Stream::open_at(&run, &proxy, anthropic, path, &request, None).await?;
+    answer(stream, &run, "msg_1", &text("next")).await?;
+    proxy.stop().await?;
+    assert_eq!(count(&run.db, "session")?, 1);
+    assert_eq!(text_rows(&run, TURNS)?, ["work:completed"; 2]);
+    assert_eq!(
+        text_rows(
+            &run,
+            "SELECT input.value ->> 'protocol' FROM parsed_change, json_each(inputs_json) input
+             WHERE input.value ->> 'kind'='exchange_started' ORDER BY change_seq"
+        )?,
+        ["openai", "openai", "anthropic"]
+    );
+    Ok(run)
+}
+
+#[tokio::test]
+async fn automatic_routes_store_what_explicit_routes_store() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        let control = below_a_base_path(&["openai", "anthropic"], [0, 1], false).await?;
+        for (protocols, routes, restart) in [
+            (&["auto", "auto"][..], [0, 1], false),
+            (&["", ""], [0, 1], false),
+            (&["auto"], [0, 0], false),
+            (&["auto"], [0, 0], true),
+        ] {
+            compare(
+                &control,
+                &below_a_base_path(protocols, routes, restart).await?,
+            )?;
+        }
+        Ok(())
+    })
+    .await?
+}

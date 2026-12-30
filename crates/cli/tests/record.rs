@@ -290,7 +290,12 @@ async fn both_modes_preserve_literal_destination_paths() -> Result<()> {
         let origin = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", origin.local_addr()?);
         let paths = ["/model=x:openai", "/a=b/c=d:raw"];
-        for (recording, protocol) in [(false, ""), (false, "openai="), (true, "openai=")] {
+        for (recording, protocol) in [
+            (false, ""),
+            (false, "openai="),
+            (true, ""),
+            (true, "openai="),
+        ] {
             let mut cmd = Command::new(BIN);
             cmd.arg("proxy");
             if recording {
@@ -325,7 +330,8 @@ async fn both_modes_preserve_literal_destination_paths() -> Result<()> {
 #[tokio::test]
 async fn non_chat_requests_keep_metadata_and_forward_both_bodies() -> Result<()> {
     timeout(Duration::from_secs(12), async {
-        let cases = [
+        let json = "application/json";
+        let metadata = [
             ("GET", "/v1/models", "application/json", b"".as_slice()),
             (
                 "POST",
@@ -346,20 +352,39 @@ async fn non_chat_requests_keep_metadata_and_forward_both_bodies() -> Result<()>
                 PROMPT,
             ),
         ];
-        for raw in [false, true] {
+        // These have the messages of a conversation, but no path that auto selects.
+        let unselected = [
+            ("POST", "/custom", json, PROMPT),
+            ("POST", "/v1/messages/batches", json, PROMPT),
+        ];
+        let chat = [
+            ("POST", CHAT, json, PROMPT),
+            ("POST", "/v1/messages", json, PROMPT),
+        ];
+        let protocols = [
+            ("openai", metadata.to_vec()),
+            ("anthropic", metadata.to_vec()),
+            ("auto", [&metadata[..], &unselected].concat()),
+            ("raw", [&metadata[..], &unselected, &chat].concat()),
+        ];
+        for ((protocol, cases), raw) in protocols
+            .iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
             let dir = tempdir()?;
             let root = dir.path();
             let origin = TcpListener::bind("127.0.0.1:0").await?;
-            let proxy = record(root, &origin, raw).await?;
+            let url = format!("http://{}", origin.local_addr()?);
+            let proxy = Proxy::record_protocols(root, &[(protocol, url)], raw).await?;
             let response = b"opaque response";
-            for (method, path, media, body) in cases {
+            for &(method, path, media, body) in cases {
                 reply(
                     request(proxy.addresses[0], &origin, method, path, media, body).await?,
                     response,
                 )
                 .await?;
             }
-            wait_for(root, "exchange_finished", 4).await?;
+            wait_for(root, "exchange_finished", cases.len() as i64).await?;
             let db = db(root)?;
             for table in ["capture_issue", "session", "turn", "step"] {
                 assert_eq!(count(&db, table)?, 0);
@@ -371,7 +396,7 @@ async fn non_chat_requests_keep_metadata_and_forward_both_bodies() -> Result<()>
                 "SELECT exchange_id, inputs_json FROM parsed_change ORDER BY change_seq",
             )?;
             let mut rows = query.query([])?;
-            for (method, path, _, body) in cases {
+            for &(method, path, _, body) in cases {
                 let path = path.split('?').next().unwrap();
                 let mut facts = Vec::new();
                 let mut id = String::new();
@@ -388,6 +413,12 @@ async fn non_chat_requests_keep_metadata_and_forward_both_bodies() -> Result<()>
                 assert_eq!(facts.len(), 4);
                 assert_eq!(facts[0]["method"], method);
                 assert_eq!(facts[0]["path"], path);
+                let selected = match *protocol {
+                    "auto" => "raw",
+                    _ if path.ends_with("/count_tokens") => "raw",
+                    protocol => protocol,
+                };
+                assert_eq!(facts[0]["protocol"], selected, "{protocol} {path}");
                 assert_eq!(facts[1]["body_bytes"], body.len());
                 assert_eq!(facts[1]["complete"], true);
                 assert_eq!(facts[2]["status"], 200);

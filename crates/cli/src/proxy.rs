@@ -40,23 +40,22 @@ impl Route {
     }
 }
 
-pub(super) fn routes(specs: &[String], recording: bool) -> Result<Vec<Route>> {
+pub(super) fn routes(specs: &[String]) -> Result<Vec<Route>> {
     let mut routes = Vec::with_capacity(specs.len());
     let mut listeners = HashSet::new();
     for (index, spec) in specs.iter().enumerate() {
         let position = index + 1;
         let (protocol, value) = match spec.split_once('=') {
+            Some(("auto", route)) => (Protocol::Auto, route),
             Some(("openai", route)) => (Protocol::OpenAi, route),
             Some(("anthropic", route)) => (Protocol::Anthropic, route),
-            _ if recording => anyhow::bail!(
-                "route {position}: recording requires openai=LISTEN=URL or anthropic=LISTEN=URL"
-            ),
+            Some(("raw", route)) => (Protocol::Raw, route),
             // A listener address contains a colon and a protocol name never does.
             Some((prefix, _)) if !prefix.contains(':') => anyhow::bail!(
-                "route {position}: expected [PROTOCOL=]LISTEN=URL with PROTOCOL as openai or \
-                 anthropic and LISTEN as HOST:PORT"
+                "route {position}: expected [PROTOCOL=]LISTEN=URL with PROTOCOL as auto, openai, \
+                 anthropic or raw and LISTEN as HOST:PORT"
             ),
-            _ => (Protocol::Raw, spec.as_str()),
+            _ => (Protocol::Auto, spec.as_str()),
         };
         let route = Route::parse(protocol, value).with_context(|| format!("route {position}"))?;
         let listener = &route.listen;
