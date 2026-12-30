@@ -75,6 +75,14 @@ impl ToolCallDraft {
         })
     }
 
+    /// Whether the response stopped inside the arguments. A finished call
+    /// without parameters can have empty arguments.
+    pub fn cut_off(&self, finished: bool) -> bool {
+        let arguments = self.function.arguments.as_deref();
+        let empty = arguments.is_some_and(|arguments| arguments.trim().is_empty());
+        self.incomplete_arguments() && !(finished && empty)
+    }
+
     fn save_fields(&mut self) {
         if !self.function.extra.is_empty() {
             let fields = std::mem::take(&mut self.function.extra);

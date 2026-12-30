@@ -94,6 +94,8 @@ impl completion::Completion for Completion {
         {
             return Ok(());
         }
+        let reason = self.fields.finish_reason.as_deref();
+        let finished = reason.is_some_and(|reason| reason != "length");
         let mut valid = true;
         let mut ordered = Vec::new();
         for item in std::mem::take(&mut self.items) {
@@ -101,7 +103,7 @@ impl completion::Completion for Completion {
                 ordered.push(item);
                 continue;
             };
-            if draft.incomplete_arguments() {
+            if draft.cut_off(finished) {
                 valid = false;
                 continue;
             }

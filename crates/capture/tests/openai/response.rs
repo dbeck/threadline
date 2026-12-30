@@ -463,3 +463,87 @@ fn only_identical_call_occurrences_are_suppressed() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_finished_call_can_have_empty_arguments() -> Result<()> {
+    for (arguments, reason, kept) in [
+        ("", "tool_calls", true),
+        (" ", "tool_calls", true),
+        ("", "length", false),
+        ("{", "tool_calls", false),
+    ] {
+        for streaming in [false, true] {
+            let field = if streaming { "delta" } else { "message" };
+            let call = json!({"id":"c","function":{"name":"now","arguments":arguments}});
+            let reply = json!({"choices":[{field:{"tool_calls":[call]},"finish_reason":reason}]});
+            let data = if streaming {
+                format!("data: {reply}\n\n{DONE}")
+            } else {
+                reply.to_string()
+            };
+            let (_dir, mut writer, db) = store()?;
+            let reply = Reply {
+                streaming,
+                ..Reply::json(data.as_bytes())
+            };
+            send(&mut writer, false, reply.events(A, PROMPT))?;
+            assert_eq!(count(&db, "step WHERE kind='ToolCall'"), i64::from(kept));
+            assert_eq!(count(&db, "capture_issue"), i64::from(!kept));
+            if kept {
+                // Some clients replace the empty arguments with an object.
+                let mut request: Value = serde_json::from_slice(PROMPT)?;
+                let messages = request["messages"].as_array_mut().unwrap();
+                let call = json!({"id":"c","function":{"name":"now","arguments":"{}"}});
+                messages.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));
+                messages.push(json!({"role":"tool","tool_call_id":"c","content":"noon"}));
+                let request = request.to_string();
+                let answer =
+                    br#"{"choices":[{"message":{"content":"Noon."},"finish_reason":"stop"}]}"#;
+                let answer = Reply::json(answer).events(B, request.as_bytes());
+                send(&mut writer, false, answer)?;
+                assert_eq!(count(&db, "step WHERE kind='ToolCall'"), 1);
+                assert_eq!(
+                    count(
+                        &db,
+                        "step WHERE kind='ToolResult' AND parent_id IS NOT NULL"
+                    ),
+                    1
+                );
+                assert_eq!(count(&db, "turn WHERE status='completed'"), 1);
+                assert_eq!(count(&db, "turn"), 1);
+            }
+            writer.close()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fragments_that_repeat_the_id_continue_a_call_with_empty_arguments() -> Result<()> {
+    let mut data = String::new();
+    for arguments in ["", "{\"zone\":", "\"utc\"}"] {
+        let call = json!({"id":"c","index":0,"function":{"name":"now","arguments":arguments}});
+        let frame = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+        data.push_str(&format!("data: {frame}\n\n"));
+    }
+    data.push_str(&format!("{STOP}{DONE}"));
+    let (dir, mut writer, db) = store()?;
+    send(
+        &mut writer,
+        false,
+        Reply::sse(data.as_bytes()).events(A, PROMPT),
+    )?;
+    let events = recorded(&db, A);
+    let ParsedEvent::ResponseComplete {
+        sections: items, ..
+    } = response(&events)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        sections(&dir, &db, items),
+        expected(&[("ToolCall", "now\n{\"zone\":\"utc\"}")])
+    );
+    assert_eq!(count(&db, "capture_issue"), 0);
+    writer.close()
+}
