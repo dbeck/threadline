@@ -5,15 +5,16 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use serde_json::Value;
-use threadline_store::conversation::{HarnessIdentity, ModelEvent, ParsedCapture, ParsedEvent};
+use threadline_store::conversation::{
+    HarnessIdentity, ModelEvent, ParsedCapture, ParsedEvent, Request,
+};
 use threadline_store::{CaptureIssue, ContentWriter, ConversationStore, IssueKind};
 use threadline_transport::events::{ContentHeaders, EventKind, Protocol, TransportEvent};
 use uuid::Uuid;
 
 use crate::decode::ContentEncoding;
-use crate::openai::request;
 use crate::response::{Response, ResponseHead};
-use crate::{cause_name, event_record, identity, micros};
+use crate::{anthropic, cause_name, event_record, identity, micros, openai};
 
 /// Feed events in receiver order, including the terminal event for every exchange.
 /// After a store error, discard the capture and reopen the writer.
@@ -79,6 +80,7 @@ impl<'a> ExchangeCapture<'a> {
                 id,
                 Exchange {
                     started_us: ts_us,
+                    protocol: *protocol,
                     method: method.to_string(),
                     identity,
                     kind,
@@ -118,13 +120,15 @@ impl RequestKind {
         headers: &ContentHeaders,
     ) -> Self {
         let path = path.unwrap_or_default();
-        if protocol != Protocol::OpenAi
-            || method != "POST"
-            || path.ends_with("/messages/count_tokens")
-        {
+        let endpoint = match protocol {
+            Protocol::OpenAi => "/chat/completions",
+            Protocol::Anthropic => "/messages",
+            Protocol::Raw => return Self::Metadata,
+        };
+        if method != "POST" || path.ends_with("/messages/count_tokens") {
             return Self::Metadata;
         }
-        if path.ends_with("/chat/completions") {
+        if path.ends_with(endpoint) {
             return Self::Chat;
         }
         if let Some(value) = &headers.content_type {
@@ -160,6 +164,7 @@ impl RequestKind {
 
 struct Exchange {
     started_us: i64,
+    protocol: Protocol,
     method: String,
     identity: Option<HarnessIdentity>,
     kind: RequestKind,
@@ -168,6 +173,25 @@ struct Exchange {
 }
 
 impl Exchange {
+    fn split_request(
+        &self,
+        body: Vec<u8>,
+        capture: &mut ParsedCapture,
+    ) -> Option<(Request, Option<HarnessIdentity>)> {
+        if self.protocol == Protocol::Anthropic {
+            anthropic::request::split(body, capture).map(|request| (request, None))
+        } else {
+            openai::request::split(body, capture)
+        }
+    }
+
+    // Anthropic responses keep their metadata only.
+    fn start_response(&mut self, head: ResponseHead, capture: &mut ParsedCapture) {
+        if self.protocol == Protocol::OpenAi {
+            self.response = Some(Response::start(&self.method, head, capture));
+        }
+    }
+
     fn complete_upload(
         &mut self,
         event: &TransportEvent,
@@ -188,7 +212,7 @@ impl Exchange {
                         .is_ok_and(|v| v.get("messages").is_none())
                 {
                     self.kind = RequestKind::Metadata;
-                } else if let Some((chat, key)) = request::split(body, capture) {
+                } else if let Some((chat, key)) = self.split_request(body, capture) {
                     request = Some(Box::new(chat));
                     identity = identity.or(key);
                 } else {
@@ -212,11 +236,12 @@ impl Exchange {
         }
         if let RequestKind::Pending(early) = &mut self.kind {
             if let Some(early) = early.take() {
-                let mut response = Response::start(&self.method, early.head, capture);
-                for (observed, bytes) in early.chunks {
-                    response.push(&bytes, capture, observed);
+                self.start_response(early.head, capture);
+                if let Some(response) = &mut self.response {
+                    for (observed, bytes) in early.chunks {
+                        response.push(&bytes, capture, observed);
+                    }
                 }
-                self.response = Some(response);
             }
             self.kind = RequestKind::Chat;
         }
@@ -251,9 +276,7 @@ impl Exchange {
                 let head =
                     ResponseHead::record(status.as_u16(), headers, content_headers, capture, ts_us);
                 match &mut self.kind {
-                    RequestKind::Chat => {
-                        self.response = Some(Response::start(&self.method, head, capture))
-                    }
+                    RequestKind::Chat => self.start_response(head, capture),
                     RequestKind::Pending(early) => {
                         *early = Some(EarlyResponse {
                             head,

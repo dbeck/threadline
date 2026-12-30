@@ -1,5 +1,5 @@
 use serde_json::{Map, Value};
-use threadline_store::conversation::ParsedCapture;
+use threadline_store::conversation::{ParsedCapture, Request};
 
 pub(super) type Fields = Map<String, Value>;
 
@@ -23,6 +23,17 @@ pub(super) fn store_extras(capture: &mut ParsedCapture, mut frames: Vec<Fields>)
             Some(capture.add_content("extra", Value::Array(values).to_string()))
         }
     }
+}
+
+pub(super) fn store_tools(
+    capture: &mut ParsedCapture,
+    request: &mut Request,
+    tools: Vec<Fields>,
+) -> Option<()> {
+    let tools = serde_json::to_string(&tools).ok()?;
+    request.tools_bytes = Some(tools.len() as i64);
+    request.tools = Some(capture.add_content("tools", tools));
+    Some(())
 }
 
 pub(super) fn count(frames: &mut [Fields], name: &str) -> Option<i64> {

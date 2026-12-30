@@ -1,9 +1,9 @@
 use serde::Deserialize;
 use serde_json::Value;
-use threadline_store::canonical::call;
 use threadline_store::conversation::{Call, ParsedCapture};
 
 use crate::fields::Fields;
+use crate::message::store_call;
 
 #[derive(Deserialize)]
 pub(super) struct ToolCallDraft {
@@ -87,21 +87,15 @@ impl ToolCallDraft {
 
     pub fn store(mut self, capture: &mut ParsedCapture, index: i64) -> Option<(Call, Vec<Fields>)> {
         self.save_fields();
-        let provider_id = self.id?;
-        let name = self.function.name?;
-        if provider_id.trim().is_empty() || name.trim().is_empty() || index < 0 {
-            return None;
-        }
-        let content = call(&name, &self.function.arguments?);
-        let call = Call {
-            provider_id,
-            name,
+        let arguments = self.function.arguments?;
+        let call = store_call(
+            capture,
+            self.id?,
+            self.function.name?,
+            &arguments,
+            self.provider_type,
             index,
-            provider_type: self.provider_type,
-            bytes: content.len() as i64,
-            content_hash: capture.add_content("call", content),
-            extra_hash: None,
-        };
+        )?;
         Some((call, self.earlier))
     }
 }

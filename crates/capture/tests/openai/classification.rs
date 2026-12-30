@@ -472,40 +472,38 @@ fn retrying_a_metadata_exchange_returns_the_original_positions() -> Result<()> {
 }
 
 #[test]
-fn other_protocols_retain_metadata_and_their_headers() -> Result<()> {
-    for protocol in [Protocol::Anthropic, Protocol::Raw] {
-        for raw in [false, true] {
-            let (_dir, mut writer, db) = store()?;
-            let mut events = Reply::json(b"{}").events(A, PROMPT);
-            let EventKind::RequestStarted {
-                protocol: assigned,
-                headers,
-                ..
-            } = &mut events[0].kind
-            else {
-                unreachable!()
-            };
-            *assigned = protocol;
-            headers.anthropic_version = Some("2023-06-01".into());
-            headers.anthropic_beta = vec!["second".into(), "first".into()];
-            assert!(send(&mut writer, raw, events)?.is_empty());
-            assert!(
-                matches!(&recorded(&db, A)[0], ParsedEvent::ExchangeStarted {
+fn raw_protocol_retains_metadata_and_provider_headers() -> Result<()> {
+    for raw in [false, true] {
+        let (_dir, mut writer, db) = store()?;
+        let mut events = Reply::json(b"{}").events(A, PROMPT);
+        let EventKind::RequestStarted {
+            protocol: assigned,
+            headers,
+            ..
+        } = &mut events[0].kind
+        else {
+            unreachable!()
+        };
+        *assigned = Protocol::Raw;
+        headers.anthropic_version = Some("2023-06-01".into());
+        headers.anthropic_beta = vec!["second".into(), "first".into()];
+        assert!(send(&mut writer, raw, events)?.is_empty());
+        assert!(
+            matches!(&recorded(&db, A)[0], ParsedEvent::ExchangeStarted {
                     protocol: name, anthropic_version: Some(version), anthropic_beta, ..
-                } if name == protocol.name() && version == "2023-06-01"
+                } if name == "raw" && version == "2023-06-01"
                     && *anthropic_beta == ["second", "first"])
-            );
-            no_conversation(&db, raw);
-            if raw {
-                let payload: String = db.query_row(
-                    "SELECT payload FROM event WHERE type='raw_request_started'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let payload: Value = serde_json::from_str(&payload)?;
-                assert_eq!(payload["anthropic_version"], "2023-06-01");
-                assert_eq!(payload["anthropic_beta"], json!(["second", "first"]));
-            }
+        );
+        no_conversation(&db, raw);
+        if raw {
+            let payload: String = db.query_row(
+                "SELECT payload FROM event WHERE type='raw_request_started'",
+                [],
+                |r| r.get(0),
+            )?;
+            let payload: Value = serde_json::from_str(&payload)?;
+            assert_eq!(payload["anthropic_version"], "2023-06-01");
+            assert_eq!(payload["anthropic_beta"], json!(["second", "first"]));
         }
     }
     Ok(())

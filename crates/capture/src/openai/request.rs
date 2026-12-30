@@ -1,13 +1,10 @@
 use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
-use threadline_store::canonical::canonical;
-use threadline_store::conversation::{
-    Block, HarnessIdentity, ParsedCapture, Request, RequestMessage, Run,
-};
+use serde_json::value::RawValue;
+use threadline_store::conversation::{HarnessIdentity, ParsedCapture, Request, RequestMessage};
 
 use super::call::ToolCallDraft;
-use crate::fields::{Fields, sanitize_request, store_extras, store_fields};
-use crate::text;
+use crate::fields::{Fields, sanitize_request, store_extras, store_fields, store_tools};
+use crate::message::{join_text, text_message};
 
 #[derive(Deserialize)]
 struct OpenAiRequest {
@@ -53,9 +50,7 @@ pub(crate) fn split(
         ..Default::default()
     };
     if let Some(tools) = input.tools {
-        let tools = serde_json::to_string(&tools).ok()?;
-        request.tools_bytes = Some(tools.len() as i64);
-        request.tools = Some(capture.add_content("tools", tools));
+        store_tools(capture, &mut request, tools)?;
     }
     let identity = input
         .prompt_cache_key
@@ -88,51 +83,8 @@ fn message(capture: &mut ParsedCapture, mut message: OpenAiMessage) -> Option<Re
         None if assistant && !calls.is_empty() => (String::new(), true),
         None => return None,
     };
-    let (stored, prose) = if plain && !tool {
-        (canonical(&content), Some(content))
-    } else {
-        (content, None)
-    };
-    let mut result = RequestMessage {
-        role: message.role,
-        bytes: stored.len() as i64,
-        content_hash: capture.add_content(if tool { "tool_output" } else { "text" }, stored),
-        tool_call_id: message.tool_call_id,
-        extra_hash: store_fields(capture, "extra", message.fields),
-        ..Default::default()
-    };
-    if let Some(text) = &prose {
-        if result.role == "user" {
-            result.compaction_turn = text::compaction_request(text);
-            result.side_turn = text::side_instruction(text);
-        }
-        for (kind, block) in text::blocks(text) {
-            let block = canonical(block);
-            result.blocks.push(Block {
-                kind: kind.into(),
-                bytes: block.len() as i64,
-                content_hash: capture.add_content("block", block),
-                ..Default::default()
-            });
-        }
-    }
-    if let Some(text) = prose.filter(|text| assistant && text.contains("<think>")) {
-        for (inline, run) in text::runs(&text) {
-            let run = canonical(run);
-            result.runs.push(Run {
-                inline,
-                bytes: run.len() as i64,
-                content_hash: capture.add_content("text", run),
-                ..Default::default()
-            });
-        }
-    } else if tool || result.bytes > 0 {
-        result.runs.push(Run {
-            content_hash: result.content_hash.clone(),
-            bytes: result.bytes,
-            ..Default::default()
-        });
-    }
+    let mut result = text_message(capture, message.role, content, plain, message.fields);
+    result.tool_call_id = message.tool_call_id;
     for (ordinal, draft) in calls.into_iter().enumerate() {
         let index = draft.index(ordinal);
         let (mut call, extra) = draft.store(capture, index)?;
@@ -147,35 +99,9 @@ fn content_of(raw: Box<RawValue>, fields: &mut Fields) -> Option<(String, bool)>
     if raw.starts_with('"') {
         return Some((serde_json::from_str(&raw).ok()?, true));
     }
-    let parts: Vec<Fields> = serde_json::from_str(&raw).ok()?;
-    if parts.is_empty() {
-        return None;
-    }
-    let mut texts = Vec::new();
-    let mut extras = Vec::new();
-    let mut has_extras = false;
-    for mut part in parts {
-        let Value::String(kind) = part.remove("type")? else {
-            return None;
-        };
-        if kind.is_empty() {
-            return None;
-        }
-        if kind == "text" {
-            let Value::String(text) = part.remove("text")? else {
-                return None;
-            };
-            texts.push(text);
-        }
-        has_extras |= !part.is_empty();
-        extras.push(Value::Object(part));
-    }
-    if texts.len() != extras.len() {
-        // Mixed media is opaque. In particular, inline tags in its JSON are not prose.
-        return Some((raw.into_string(), false));
-    }
-    if has_extras {
-        fields.insert("content".into(), Value::Array(extras));
-    }
-    Some((texts.join("\n"), true))
+    let parts = serde_json::from_str(&raw).ok()?;
+    Some(match join_text(parts, fields)? {
+        Some(text) => (text, true),
+        None => (raw.into_string(), false),
+    })
 }
