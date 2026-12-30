@@ -4,7 +4,7 @@ use super::*;
 impl ConversationTracker {
     /// Restores the messages a thread continuation leaves out. Returns the
     /// session of the continued response, or an issue if it is not known.
-    pub(super) fn resolve_thread(
+    pub(super) fn find_previous_response(
         &mut self,
         exchange_id: &str,
         request: &mut Request,

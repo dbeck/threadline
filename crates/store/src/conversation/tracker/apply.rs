@@ -106,7 +106,7 @@ impl ConversationTracker {
                     // evidence unchanged for retries and ordered replay.
                     let mut effective = request.as_ref().clone();
                     let thread_session = self
-                        .resolve_thread(id, &mut effective, *ts_us)
+                        .find_previous_response(id, &mut effective, *ts_us)
                         .unwrap_or_else(|issue| {
                             issues.push(issue);
                             None
