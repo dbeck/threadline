@@ -342,6 +342,95 @@ fn side_requests_and_a_compaction_repeat_a_tool_history_without_new_steps() -> R
     Ok(())
 }
 
+/// Each result with the ID and content of the call it is linked to.
+fn answered_calls(recorder: &Recorder) -> Vec<String> {
+    let linked = "FROM step r LEFT JOIN step c ON c.step_id=r.parent_id
+         WHERE r.kind='ToolResult' ORDER BY r.rowid";
+    let ids = recorder.rows(&format!("SELECT coalesce(c.provider_id,'') {linked}"));
+    let hashes = recorder.rows(&format!("SELECT coalesce(c.content_hash,'') {linked}"));
+    ids.iter()
+        .zip(&hashes)
+        .map(|(id, hash)| match hash.as_str() {
+            "" => "unlinked".to_owned(),
+            hash => format!("{id} {}", blob(&recorder.dir, &recorder.db, hash)),
+        })
+        .collect()
+}
+
+fn shell(id: &str, command: &str) -> Value {
+    json!({"type":"tool_use","id":id,"name":"bash","input":{"command":command}})
+}
+
+#[test]
+fn a_call_that_returns_with_a_shorter_command_is_not_recorded_again() -> Result<()> {
+    let made = json!([
+        shell("call_1", "cd /work && ls"),
+        shell("call_2", "cd /work && pwd")
+    ]);
+    let returned = json!([shell("call_1", "ls"), shell("call_2", "pwd")]);
+    let main = [
+        prompt("run the commands"),
+        assistant(returned),
+        user(json!([
+            {"type":"tool_result","tool_use_id":"call_1","content":"a.txt"},
+            {"type":"tool_result","tool_use_id":"call_2","content":"/work"}
+        ])),
+        assistant(json!([shell("call_3", "date")])),
+        result("call_3"),
+        said("Done."),
+        prompt("commit it"),
+    ];
+    let Recording { recorder, .. } = record(&[
+        calling(main[..1].to_vec(), made, "work:active"),
+        calling(
+            main[..3].to_vec(),
+            json!([shell("call_3", "cd /work && date")]),
+            "work:active",
+        ),
+        answered(main[..5].to_vec(), "Done.", "work:completed"),
+        answered(main.to_vec(), "Committed.", "work:completed,work:completed"),
+    ])?;
+    assert_eq!(count(&recorder.db, "step WHERE kind='ToolCall'"), 3);
+    assert_eq!(
+        answered_calls(&recorder),
+        [
+            "call_1 bash\n{\"command\":\"cd /work && ls\"}",
+            "call_2 bash\n{\"command\":\"cd /work && pwd\"}",
+            "call_3 bash\n{\"command\":\"cd /work && date\"}",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unseen_call_that_reuses_an_id_is_recorded() -> Result<()> {
+    let main = [
+        prompt("run the commands"),
+        assistant(json!([shell("call_1", "ls")])),
+        result("call_1"),
+        said("Summary."),
+        assistant(json!([shell("call_1", "pwd")])),
+        result("call_1"),
+    ];
+    let Recording { recorder, .. } = record(&[
+        calling(
+            main[..1].to_vec(),
+            json!([shell("call_1", "ls")]),
+            "work:active",
+        ),
+        answered(main[..3].to_vec(), "Summary.", "work:completed"),
+        answered(main.to_vec(), "Done.", "work:completed"),
+    ])?;
+    assert_eq!(
+        answered_calls(&recorder),
+        [
+            "call_1 bash\n{\"command\":\"ls\"}",
+            "call_1 bash\n{\"command\":\"pwd\"}",
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_compaction_beside_an_unseen_result_keeps_the_result_in_history() -> Result<()> {
     let main = [

@@ -336,7 +336,10 @@ impl ConversationTracker {
             }
 
             for call in &message.calls {
-                if self.holds_call(&session_id, &call.content_hash) {
+                if message_index < carried
+                    || self.holds_call(&session_id, &call.content_hash)
+                    || self.is_latest_call(protocol, &session_id, &call.provider_id)
+                {
                     continue;
                 }
                 let call_id =

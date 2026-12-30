@@ -15,6 +15,28 @@ impl ConversationTracker {
             .unwrap_or(false)
     }
 
+    // Claude Code can shorten a command before it returns the call. Only calls
+    // at the end of the history qualify, because providers can reuse an ID.
+    pub(super) fn is_latest_call(
+        &self,
+        protocol: Protocol,
+        session_id: &str,
+        provider_id: &str,
+    ) -> bool {
+        let Some(session) = self.sessions.get(session_id) else {
+            return false;
+        };
+        let Some(targets) = self.calls.get(&(protocol, provider_id.to_string())) else {
+            return false;
+        };
+        session
+            .history
+            .iter()
+            .rev()
+            .take_while(|entry| !entry.is_message)
+            .any(|entry| targets.iter().any(|target| target.step_id == entry.id))
+    }
+
     pub(super) fn carried(&self, session_id: &str, request: &Request) -> usize {
         if let Some(carried) = self.ordered_carried(session_id, request) {
             return carried;
