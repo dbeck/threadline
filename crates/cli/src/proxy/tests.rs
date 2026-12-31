@@ -24,6 +24,17 @@ async fn a_writer_panic_fails_capture_and_releases_the_store() -> Result<()> {
     ConversationStore::open(root.path())?.close()
 }
 
+/// An address that the proxy can bind. While the returned connection is open,
+/// the system does not assign its port automatically, but a listener can still
+/// bind it by number.
+async fn reserve_address() -> Result<(SocketAddr, [TcpStream; 2])> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let client = TcpStream::connect(address).await?;
+    let (server, _) = listener.accept().await?;
+    Ok((address, [client, server]))
+}
+
 #[tokio::test]
 async fn a_later_bind_or_tls_error_releases_every_listener_and_the_store() -> Result<()> {
     // Only the child should see the missing trust roots.
@@ -65,7 +76,7 @@ async fn a_later_bind_or_tls_error_releases_every_listener_and_the_store() -> Re
     ] {
         let root = tempfile::tempdir()?;
         let path = root.path().to_owned();
-        let first = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let (first, _reserved) = reserve_address().await?;
         let routes = vec![
             Route::parse(
                 Protocol::Raw,
@@ -194,9 +205,9 @@ async fn a_failed_writer_cancels_both_backpressured_listeners_even_during_drain(
 
 async fn fail_writer(draining: bool, panic: bool) -> Result<()> {
     let origin = TcpListener::bind("127.0.0.1:0").await?;
-    let first = TcpListener::bind("127.0.0.1:0").await?;
-    let second = TcpListener::bind("127.0.0.1:0").await?;
-    let addresses = [first.local_addr()?, second.local_addr()?];
+    let (first, _first_reserved) = reserve_address().await?;
+    let (second, _second_reserved) = reserve_address().await?;
+    let addresses = [first, second];
     let mut routes = Vec::new();
     for address in addresses {
         routes.push(Route::parse(
@@ -204,7 +215,6 @@ async fn fail_writer(draining: bool, panic: bool) -> Result<()> {
             &format!("{address}=http://{}", origin.local_addr()?),
         )?);
     }
-    drop((first, second));
     let (ready, listening) = oneshot::channel();
     let (stop, stopped) = oneshot::channel();
     let interrupt = async move {

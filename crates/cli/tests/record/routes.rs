@@ -115,7 +115,12 @@ async fn later_tls_failure_announces_no_listener_and_releases_the_store() -> Res
     timeout(Duration::from_secs(8), async {
         let dir = tempdir()?;
         let root = dir.path().join("conversation");
-        let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        // The system does not assign the port to others while this connection is open.
+        let _client = TcpStream::connect(address).await?;
+        let _server = listener.accept().await?;
+        drop(listener);
         let output = Command::new(BIN)
             .arg("proxy")
             .arg("--store")
