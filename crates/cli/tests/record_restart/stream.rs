@@ -139,11 +139,17 @@ impl Stream {
             .await
     }
 
-    pub async fn finish(mut self, run: &Run) -> Result<String> {
+    pub async fn finish(self, run: &Run) -> Result<String> {
+        let id = self.end(run).await?;
+        run.check_outcome(&id)?;
+        Ok(id)
+    }
+
+    /// End the HTTP body whether or not the response in it is complete.
+    pub async fn end(mut self, run: &Run) -> Result<String> {
         self.upstream.write_all(b"0\r\n\r\n").await?;
         assert!(read_chunk(&mut self.client).await?.is_empty());
         run.wait(&self.id, "exchange_finished").await?;
-        run.check_outcome(&self.id)?;
         Ok(self.id)
     }
 

@@ -7,6 +7,7 @@ use threadline_capture::InlineThinking;
 
 mod exchange;
 mod proxy;
+mod stats;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -68,6 +69,12 @@ enum CaptureCommand {
 enum StoreCommand {
     /// Check the indexed blobs against their recorded sizes and SHA-256 digests.
     Verify,
+    /// Count the recorded data, responses and tokens.
+    Stats {
+        /// Count only the responses that ended on this UTC day, and their tokens.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        day: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -77,6 +84,11 @@ enum SessionCommand {
         /// Maximum number of sessions.
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..))]
         limit: i64,
+    },
+    /// Count the turns, steps, responses and tokens of a session.
+    Stats {
+        #[arg(long, value_name = "ID")]
+        session_id: String,
     },
 }
 
@@ -155,6 +167,12 @@ fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCo
                 }
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        CaptureCommand::Store(StoreCommand::Stats { day }) => {
+            stats::store(&store, day.as_deref())?;
+        }
+        CaptureCommand::Session(SessionCommand::Stats { session_id }) => {
+            stats::session(&store, &session_id)?;
         }
         CaptureCommand::Session(SessionCommand::List { limit }) => {
             let sessions = threadline_store::list_sessions(store, limit)?;

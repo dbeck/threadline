@@ -364,6 +364,21 @@ async fn a_conversation_continues_on_a_route_with_the_other_protocol() -> Result
                     "1:Prose:claude-served:14",
                 ]
             );
+            let session: String =
+                control
+                    .db
+                    .query_row("SELECT session_id FROM session", [], |r| r.get(0))?;
+            let args = ["session", "stats", "--session-id", &session];
+            let stats = String::from_utf8(stdout(cli(control.root(), &args)))?;
+            assert!(
+                stats.ends_with(
+                    "responses\t2\nresponses without usage\t0\nprompt tokens\t16\n\
+                     completion tokens\t7\ntotal tokens\t23\nreasoning tokens\t-\n\
+                     cached tokens\t-\ncache write tokens\t-\n\
+                     model responses\tclaude-served\t1\nmodel responses\tlocal-served\t1\n"
+                ),
+                "{stats}"
+            );
             compare(&control, &across_protocols(true, header).await?)?;
         }
         Ok(())

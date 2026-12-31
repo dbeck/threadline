@@ -343,6 +343,32 @@ Copy the session ID from the first field to list only the turns of that session.
 target/debug/threadline --store ./conversation turn list --session-id 00000000-044c-7eb6-8c7b-d9f7f9ce2ea9
 ```
 
+## Count responses and tokens
+
+Show what a session used, the whole store, or the responses of one UTC day.
+
+```sh
+target/debug/threadline --store ./conversation session stats --session-id 00000000-044c-7eb6-8c7b-d9f7f9ce2ea9
+target/debug/threadline --store ./conversation store stats
+target/debug/threadline --store ./conversation store stats --day 2026-12-31
+```
+
+Each line gives a name and a value, separated by a tab. A `model responses` line
+gives the model that answered and its number of responses, with the most used
+model first. A dash means that no response reported the count or, in place of a
+model, that the response named none.
+
+| Lines | Counted |
+| --- | --- |
+| `tool calls`, `tool results` | Calls made by the model and results sent back to it. Tools run by the provider are left out. |
+| `recalled tool calls` | Earlier calls listed in the opening context of a turn, once for each turn that lists them |
+| `responses` | Responses with recorded content, including interrupted ones |
+| `responses without usage` | The responses that reported no tokens, which the token lines do not cover |
+| Token lines | The counts reported by the provider. Prompt tokens include cached tokens and cache writes, and completion tokens include reasoning tokens. If a provider reports no total, prompt and completion tokens are added up when both are known, and so are cache writes reported by duration. |
+
+A response belongs to the day it ended. With `--day`, only the responses, tokens
+and models are shown.
+
 ## List recorded turns
 
 List the 20 most recently started turns across sessions. The second command

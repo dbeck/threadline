@@ -30,6 +30,8 @@ mod recorder;
 mod routes;
 #[path = "record_restart/stream.rs"]
 mod stream;
+#[path = "record_restart/usage.rs"]
+mod usage;
 
 use common::{cli, stdout};
 use conversation::{normalized, parsed_hashes, snapshot, stripped_copy};

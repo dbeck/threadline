@@ -164,6 +164,18 @@ fn read_turn(root: &Path) -> Result<()> {
     {
         assert_eq!(read(&["step", "content", &row[2]])?, expected);
     }
+    let stats = read(&["session", "stats", "--session-id", session[0]])?;
+    for line in [
+        "tool calls\t1",
+        "tool results\t1",
+        "responses\t2",
+        "responses without usage\t1",
+        "total tokens\t9",
+        "model responses\tlocal\t1",
+    ] {
+        assert!(stats.lines().any(|found| found == line), "{line}: {stats}");
+    }
+    assert!(read(&["store", "stats"])?.ends_with(&stats));
     let context = rows("context")?;
     assert_eq!(context.len(), 1);
     assert_eq!(context[0][3], "recalled");
@@ -179,7 +191,7 @@ async fn stream_call(proxy: &Proxy, origin: &TcpListener, body: &[u8]) -> Result
     let frames = [
         r#"{"choices":[{"delta":{"content":"checking"}}]}"#,
         r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}"#,
-        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        r#"{"model":"local","choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"total_tokens":9}}"#,
         "[DONE]",
     ];
     let (mut client, mut upstream) = chat_request(proxy.addresses[0], origin, CHAT, body).await?;

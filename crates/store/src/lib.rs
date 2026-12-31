@@ -12,8 +12,10 @@ mod schema;
 mod search;
 mod section;
 mod session;
+mod stats;
 mod step;
 mod turn;
+mod usage;
 mod verify;
 
 pub use context::{ContextEntry, TurnContext, turn_context_by_id};
@@ -27,11 +29,13 @@ pub use raw::{
 pub use search::{StepMatch, search_steps};
 pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};
 pub use session::{SessionSummary, list_sessions};
+pub use stats::{ConversationCounts, SessionStats, StoreStats, session_stats, store_stats};
 pub use step::{
     TurnStep, TurnSteps, list_step_references, read_step_content, turn_steps_by_id,
     turn_steps_from_step,
 };
 pub use turn::{TurnSummary, list_turns};
+pub use usage::{ModelResponseCount, UsageTotals, day_usage};
 pub use verify::{VerificationReport, verify};
 
 use std::fs::{self, File};
