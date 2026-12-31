@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 const CLAUDE_CODE_COMPACTION_OPENING: &str = "CRITICAL: Respond with TEXT ONLY";
 const CLAUDE_CODE_COMPACTION: &str =
     "Your task is to create a detailed summary of the conversation so far";
@@ -128,15 +130,49 @@ pub(super) fn blocks(content: &str) -> Vec<(&'static str, &str)> {
         .collect()
 }
 
+/// How reasoning inside the text of an OpenAI answer is recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InlineThinking {
+    /// Text between `<think>` and `</think>` is thinking.
+    #[default]
+    Auto,
+    /// Text is thinking from the start until a closing tag.
+    Always,
+    /// Tags are ordinary text.
+    Never,
+}
+
+impl FromStr for InlineThinking {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            _ => Err("expected auto, always or never".into()),
+        }
+    }
+}
+
 // A delimiter or a Markdown backtick run can straddle any two provider deltas.
-#[derive(Default)]
 pub(super) struct InlineSplitter {
+    mode: InlineThinking,
     in_think: bool,
     code_ticks: Option<usize>,
     pending: String,
 }
 
 impl InlineSplitter {
+    pub fn new(mode: InlineThinking) -> Self {
+        Self {
+            mode,
+            in_think: mode == InlineThinking::Always,
+            code_ticks: None,
+            pending: String::new(),
+        }
+    }
+
     fn kind(&self) -> &'static str {
         if self.in_think {
             "InlineThinking"
@@ -150,6 +186,9 @@ impl InlineSplitter {
     }
 
     pub fn split(&mut self, text: &str) -> Vec<(&'static str, String)> {
+        if self.mode == InlineThinking::Never {
+            return vec![(self.kind(), text.to_owned())];
+        }
         let mut buffer = std::mem::take(&mut self.pending);
         buffer.push_str(text);
         let mut pieces = Vec::new();

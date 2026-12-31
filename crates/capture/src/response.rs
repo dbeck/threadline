@@ -9,6 +9,7 @@ use crate::decode::ContentEncoding;
 use crate::exchange::{DecodedBody, unparsed};
 use crate::fields::store_extras;
 use crate::sse::SseParser;
+use crate::text::InlineThinking;
 use crate::{anthropic, openai};
 
 pub(super) struct Response {
@@ -72,6 +73,7 @@ impl Response {
     pub fn start(
         protocol: Protocol,
         method: &str,
+        inline_thinking: InlineThinking,
         head: ResponseHead,
         capture: &mut ParsedCapture,
     ) -> Self {
@@ -90,7 +92,7 @@ impl Response {
         });
         let completion: Box<dyn Completion> = match protocol {
             Protocol::Anthropic => Box::<anthropic::completion::Completion>::default(),
-            _ => Box::<openai::completion::Completion>::default(),
+            _ => Box::new(openai::completion::Completion::new(inline_thinking)),
         };
         let mut response = Self {
             decoder,

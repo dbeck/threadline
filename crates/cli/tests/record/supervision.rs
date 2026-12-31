@@ -14,6 +14,18 @@ async fn usage_errors_leave_the_store_and_listener_untouched() -> Result<()> {
     let args = ["proxy", "--route", &route];
     let missing = Command::new(BIN).args(args).arg("--raw").output().await?;
     assert_error(missing, 2, "--raw requires --store");
+    let with_mode = [&args[..], &["--inline-thinking"]].concat();
+    for mode in ["auto", "always", "never"] {
+        let missing = Command::new(BIN)
+            .args(&with_mode)
+            .arg(mode)
+            .output()
+            .await?;
+        assert_error(missing, 2, "--inline-thinking requires --store");
+    }
+    let unknown = [&with_mode[..], &["sometimes"]].concat();
+    assert_error(cli(&root, &unknown), 2, "expected auto, always or never");
+    assert!(!root.exists());
     for prefix in ["=", "unknown=", "Anthropic="] {
         let route = format!("{prefix}{base}");
         let forward = Command::new(BIN)

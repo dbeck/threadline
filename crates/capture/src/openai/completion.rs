@@ -7,7 +7,7 @@ use super::call::ToolCallDraft;
 use crate::completion::{self, CompletionFields};
 use crate::fields::{Fields, count, detail, store_extras};
 use crate::message::{INCOMPLETE_CALL, call_section};
-use crate::text::InlineSplitter;
+use crate::text::{InlineSplitter, InlineThinking};
 
 #[derive(Deserialize)]
 struct Frame {
@@ -53,7 +53,6 @@ enum Item {
     Call(Section),
 }
 
-#[derive(Default)]
 pub(crate) struct Completion {
     items: Vec<Item>,
     inline: InlineSplitter,
@@ -194,6 +193,14 @@ impl completion::Completion for Completion {
 }
 
 impl Completion {
+    pub fn new(inline_thinking: InlineThinking) -> Self {
+        Self {
+            items: Vec::new(),
+            inline: InlineSplitter::new(inline_thinking),
+            fields: CompletionFields::default(),
+        }
+    }
+
     fn collect(&mut self, data: &[u8], streaming: bool) -> Result<(), &'static str> {
         let mut frame: Frame =
             serde_json::from_slice(data).map_err(|_| "invalid completion data")?;

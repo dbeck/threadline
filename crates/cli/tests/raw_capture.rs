@@ -551,7 +551,7 @@ async fn pause_and_resume_capture() -> Result<()> {
     let (resume, paused) = oneshot::channel::<()>();
     let writer = tokio::task::spawn_blocking(move || {
         paused.blocking_recv()?;
-        threadline_capture::record(&mut receiver, store, true)
+        threadline_capture::record(&mut receiver, store, true, Default::default())
     });
     let origin = TcpListener::bind("127.0.0.1:0").await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;

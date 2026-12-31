@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use http::uri::Authority;
+use threadline_capture::InlineThinking;
 use threadline_store::ConversationStore;
 use threadline_transport::events::{EventReceiver, Protocol, TransportEvents};
 use threadline_transport::{Upstream, prepare_with_events};
@@ -74,6 +75,7 @@ pub(super) async fn run(
     routes: Vec<Route>,
     store: Option<PathBuf>,
     retain_raw: bool,
+    inline_thinking: InlineThinking,
 ) -> Result<()> {
     let interrupt = tokio::signal::ctrl_c();
     let Some(root) = store else {
@@ -84,7 +86,9 @@ pub(super) async fn run(
         routes,
         interrupt,
         move || ConversationStore::open(root),
-        move |receiver, store| threadline_capture::record(receiver, store, retain_raw),
+        move |receiver, store| {
+            threadline_capture::record(receiver, store, retain_raw, inline_thinking)
+        },
     )
     .await
 }

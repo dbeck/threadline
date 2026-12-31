@@ -5,7 +5,7 @@ use threadline_store::conversation::{HarnessIdentity, ParsedCapture, Request, Re
 use super::call::ToolCallDraft;
 use crate::fields::{Fields, sanitize_request, store_extras, store_fields, store_tools};
 use crate::message::{join_text, prose_runs, text_message};
-use crate::text::InlineSplitter;
+use crate::text::{InlineSplitter, InlineThinking};
 
 #[derive(Deserialize)]
 struct OpenAiRequest {
@@ -30,6 +30,7 @@ struct OpenAiMessage {
 
 pub(crate) fn split(
     body: Vec<u8>,
+    inline_thinking: InlineThinking,
     capture: &mut ParsedCapture,
 ) -> Option<(Request, Option<HarnessIdentity>)> {
     let mut input: OpenAiRequest = serde_json::from_slice(&body).ok()?;
@@ -41,7 +42,7 @@ pub(crate) fn split(
     let messages = input
         .messages
         .into_iter()
-        .map(|m| message(capture, m))
+        .map(|m| message(capture, m, inline_thinking))
         .collect::<Option<_>>()?;
     let mut request = Request {
         model: input.model,
@@ -60,7 +61,11 @@ pub(crate) fn split(
     Some((request, identity))
 }
 
-fn message(capture: &mut ParsedCapture, mut message: OpenAiMessage) -> Option<RequestMessage> {
+fn message(
+    capture: &mut ParsedCapture,
+    mut message: OpenAiMessage,
+    inline_thinking: InlineThinking,
+) -> Option<RequestMessage> {
     let role = message.role.as_str();
     let tool = matches!(role, "tool" | "function");
     let assistant = role == "assistant";
@@ -84,8 +89,8 @@ fn message(capture: &mut ParsedCapture, mut message: OpenAiMessage) -> Option<Re
         None if assistant && !calls.is_empty() => (String::new(), true),
         None => return None,
     };
-    let runs =
-        (assistant && plain).then(|| prose_runs(capture, InlineSplitter::default().runs(&content)));
+    let runs = (assistant && plain)
+        .then(|| prose_runs(capture, InlineSplitter::new(inline_thinking).runs(&content)));
     let mut result = text_message(capture, message.role, content, plain, message.fields);
     if let Some(runs) = runs {
         result.runs = runs;

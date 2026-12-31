@@ -587,3 +587,89 @@ async fn automatic_routes_store_what_explicit_routes_store() -> Result<()> {
     })
     .await?
 }
+
+/// An OpenAI answer without a closing tag, then a prompt that carries it on the
+/// next listener.
+async fn always_across(
+    protocol: &'static str,
+    restart: bool,
+    header: Option<&str>,
+) -> Result<Vec<String>> {
+    let protocols = ["openai", protocol];
+    let (run, mut proxy) = Run::start_mode(tempdir()?, false, &protocols, Some("always")).await?;
+    run.chat_at(&proxy, OPENAI, &[user("hello")], header)
+        .await?
+        .reply(&run, "plan", "identity")
+        .await?;
+    if restart {
+        proxy = run.restart(proxy, false, false).await?;
+    }
+    let messages = [user("hello"), assistant(json!("plan")), user("next")];
+    if protocol == "openai" {
+        run.chat_at(&proxy, 1, &messages, header)
+            .await?
+            .reply(&run, "done</think>answer", "identity")
+            .await?;
+    } else {
+        let request = body(&messages).to_string();
+        let stream = Stream::open_at(&run, &proxy, 1, MESSAGES, &request, header).await?;
+        answer(stream, &run, "msg_1", &text("answer")).await?;
+    }
+    proxy.stop().await?;
+    assert_eq!(count(&run.db, "capture_issue")?, 0);
+    let mut stmt = run.db.prepare(
+        "SELECT z.rowid || '.' || t.seq || ' ' || t.kind || ' ' || s.direction || ' ' || s.kind,
+                b.path
+         FROM step s JOIN session z USING(session_id) JOIN turn t USING(turn_id)
+         JOIN blob b ON b.hash=s.content_hash
+         WHERE s.kind != 'UserContext' ORDER BY s.rowid",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.map(|row| {
+        let (step, path): (String, String) = row?;
+        let content = std::fs::read_to_string(run.root().join("blobs").join(path))?;
+        Ok(format!("{step}: {content}"))
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn always_matches_between_openai_routes_but_not_on_an_anthropic_route() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        for header in [None, Some(CLIENT)] {
+            for restart in [false, true] {
+                assert_eq!(
+                    always_across("openai", restart, header).await?,
+                    [
+                        "1.0 work request UserMessage: hello",
+                        "1.0 work response InlineThinking: plan",
+                        "1.1 work request UserMessage: next",
+                        "1.1 work response InlineThinking: done",
+                        "1.1 work response Prose: answer",
+                    ]
+                );
+                let expected: &[&str] = if header.is_some() {
+                    &[
+                        "1.0 work request UserMessage: hello",
+                        "1.0 work response InlineThinking: plan",
+                        "1.1 history request Prose: plan",
+                        "1.2 work request UserMessage: next",
+                        "1.2 work response Prose: answer",
+                    ]
+                } else {
+                    &[
+                        "1.0 work request UserMessage: hello",
+                        "1.0 work response InlineThinking: plan",
+                        "2.0 history request UserMessage: hello",
+                        "2.0 history request Prose: plan",
+                        "2.1 work request UserMessage: next",
+                        "2.1 work response Prose: answer",
+                    ]
+                };
+                assert_eq!(always_across("anthropic", restart, header).await?, expected);
+            }
+        }
+        Ok(())
+    })
+    .await?
+}

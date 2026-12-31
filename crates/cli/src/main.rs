@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use threadline_capture::InlineThinking;
 
 mod exchange;
 mod proxy;
@@ -35,6 +36,12 @@ enum Command {
         /// Stored conversations can contain sensitive data even without --raw.
         #[arg(long)]
         raw: bool,
+        /// How to record reasoning inside the text of OpenAI answers. Requires --store.
+        /// With auto, the default, text between <think> and </think> is reasoning.
+        /// With always, text is reasoning until a closing tag, even if none arrives.
+        /// With never, tags are ordinary text.
+        #[arg(long, value_name = "MODE")]
+        inline_thinking: Option<InlineThinking>,
     },
     #[command(flatten)]
     Capture(CaptureCommand),
@@ -223,10 +230,27 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ErrorKind::MissingRequiredArgument,
             "--raw requires --store <DIR>",
         ),
-        (Command::Proxy { routes, raw }, store) => {
+        (
+            Command::Proxy {
+                inline_thinking: Some(_),
+                ..
+            },
+            None,
+        ) => usage_error(
+            ErrorKind::MissingRequiredArgument,
+            "--inline-thinking requires --store <DIR>",
+        ),
+        (
+            Command::Proxy {
+                routes,
+                raw,
+                inline_thinking,
+            },
+            store,
+        ) => {
             let routes = proxy::routes(&routes)
                 .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, format!("{err:#}")));
-            proxy::run(routes, store, raw)?;
+            proxy::run(routes, store, raw, inline_thinking.unwrap_or_default())?;
             Ok(ExitCode::SUCCESS)
         }
         (Command::Capture(command), Some(store)) => run_capture(store, command),

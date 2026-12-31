@@ -10,6 +10,7 @@ mod sse;
 mod text;
 
 pub use exchange::ExchangeCapture;
+pub use text::InlineThinking;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,8 +26,9 @@ pub fn record(
     receiver: &mut EventReceiver,
     mut store: ConversationStore,
     retain_raw: bool,
+    inline_thinking: InlineThinking,
 ) -> Result<()> {
-    let mut capture = ExchangeCapture::new(&mut store);
+    let mut capture = ExchangeCapture::new(&mut store).with_inline_thinking(inline_thinking);
     if retain_raw {
         capture = capture.with_raw();
     }

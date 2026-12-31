@@ -53,15 +53,21 @@ struct Run {
     dir: TempDir,
     db: Connection,
     origins: Vec<Origin>,
+    inline_thinking: Option<&'static str>,
 }
 
-async fn launch(root: &Path, origins: &[Origin], raw: bool) -> Result<Proxy> {
+async fn launch(
+    root: &Path,
+    origins: &[Origin],
+    raw: bool,
+    inline_thinking: Option<&str>,
+) -> Result<Proxy> {
     let mut routes = Vec::with_capacity(origins.len());
     for origin in origins {
         let url = format!("http://{}", origin.listener.local_addr()?);
         routes.push((origin.protocol, url));
     }
-    Proxy::record_protocols(root, &routes, raw).await
+    Proxy::record_protocols(root, &routes, raw, inline_thinking).await
 }
 
 impl Run {
@@ -78,17 +84,34 @@ impl Run {
         raw: bool,
         protocols: &[&'static str],
     ) -> Result<(Self, Proxy)> {
+        Self::start_mode(dir, raw, protocols, None).await
+    }
+
+    async fn start_mode(
+        dir: TempDir,
+        raw: bool,
+        protocols: &[&'static str],
+        inline_thinking: Option<&'static str>,
+    ) -> Result<(Self, Proxy)> {
         let mut origins = Vec::with_capacity(protocols.len());
         for protocol in protocols {
             origins.push(Origin::bind(protocol).await?);
         }
-        let proxy = launch(dir.path(), &origins, raw).await?;
+        let proxy = launch(dir.path(), &origins, raw, inline_thinking).await?;
         let db = db(dir.path())?;
-        Ok((Self { dir, db, origins }, proxy))
+        Ok((
+            Self {
+                dir,
+                db,
+                origins,
+                inline_thinking,
+            },
+            proxy,
+        ))
     }
 
     async fn launch(&self, raw: bool) -> Result<Proxy> {
-        launch(self.root(), &self.origins, raw).await
+        launch(self.root(), &self.origins, raw, self.inline_thinking).await
     }
 
     fn root(&self) -> &Path {

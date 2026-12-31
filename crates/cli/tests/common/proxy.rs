@@ -18,13 +18,14 @@ pub struct Proxy {
 impl Proxy {
     pub async fn record(root: &Path, urls: &[String], raw: bool) -> Result<Self> {
         let routes: Vec<_> = urls.iter().map(|url| ("openai", url.clone())).collect();
-        Self::record_protocols(root, &routes, raw).await
+        Self::record_protocols(root, &routes, raw, None).await
     }
 
     pub async fn record_protocols(
         root: &Path,
         routes: &[(&str, String)],
         raw: bool,
+        inline_thinking: Option<&str>,
     ) -> Result<Self> {
         let mut cmd = AsyncCommand::new(BIN);
         cmd.arg("proxy").arg("--store").arg(root);
@@ -35,6 +36,9 @@ impl Proxy {
         }
         if raw {
             cmd.arg("--raw");
+        }
+        if let Some(mode) = inline_thinking {
+            cmd.args(["--inline-thinking", mode]);
         }
         Self::launch_routes(&mut cmd, routes.len()).await
     }

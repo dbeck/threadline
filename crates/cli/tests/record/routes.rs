@@ -11,6 +11,7 @@ fn help_shows_how_to_record_both_protocols() -> Result<()> {
     assert!(help.contains("--route 127.0.0.1:8790=https://api.anthropic.com"));
     assert!(help.contains("every route"));
     assert!(help.contains("without --raw"));
+    assert!(help.contains("--inline-thinking <MODE>"));
     Ok(())
 }
 
@@ -204,7 +205,7 @@ async fn a_base_path_in_the_destination_does_not_select_the_protocol() -> Result
             let root = dir.path();
             let origin = TcpListener::bind("127.0.0.1:0").await?;
             let url = format!("http://{}/v1", origin.local_addr()?);
-            let proxy = Proxy::record_protocols(root, &[(route, url)], false).await?;
+            let proxy = Proxy::record_protocols(root, &[(route, url)], false, None).await?;
             let client = send_request(
                 proxy.addresses[0],
                 "POST",

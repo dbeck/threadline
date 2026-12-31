@@ -375,7 +375,7 @@ async fn non_chat_requests_keep_metadata_and_forward_both_bodies() -> Result<()>
             let root = dir.path();
             let origin = TcpListener::bind("127.0.0.1:0").await?;
             let url = format!("http://{}", origin.local_addr()?);
-            let proxy = Proxy::record_protocols(root, &[(protocol, url)], raw).await?;
+            let proxy = Proxy::record_protocols(root, &[(protocol, url)], raw, None).await?;
             let response = b"opaque response";
             for &(method, path, media, body) in cases {
                 reply(

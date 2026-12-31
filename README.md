@@ -115,6 +115,36 @@ information. Adding `--raw` also retains the original request and response
 body bytes on every route, including credentials that the parser may
 redact from the conversation.
 
+### Reasoning inside answers
+
+Some models write their reasoning into the answer between `<think>` and
+`</think>`. Threadline records it separately from the answer. If a server sends
+the tags differently, choose a mode with `--inline-thinking MODE`.
+
+| Mode | OpenAI answers |
+| --- | --- |
+| `auto`, the default | Text between the tags is reasoning. |
+| `always` | Text is reasoning from the start until a closing tag. Use it for servers that leave out the opening tag. |
+| `never` | Tags are ordinary text. |
+
+The mode applies to every OpenAI route. Anthropic answers are recorded the same
+way in every mode. Outside reasoning, tags in Markdown code are ordinary text.
+Inside it, the next closing tag ends the reasoning even in code. In `always`, the
+answer starts inside reasoning.
+
+`always` also records an answer without a closing tag as reasoning. Use a separate
+process and store for models that do not reason this way. If a conversation moves
+from an OpenAI route to an Anthropic route, such an answer no longer matches the
+recorded one. It is recorded again in a `history` turn, which starts a second
+session if the client sends no session identity.
+
+A compaction summary without a closing tag is also recorded as reasoning. Its
+session is then linked to the conversation only if the client sends the session
+identity with the compaction request.
+
+Keep one mode for each store. Changing it leaves earlier recordings as they are,
+but a conversation that continues can be recorded again in the same way.
+
 ### Keep the original bytes
 
 Give `--raw` once to retain every transport event and both bodies as they were

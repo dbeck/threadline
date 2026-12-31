@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::decode::ContentEncoding;
 use crate::response::{Response, ResponseHead};
+use crate::text::InlineThinking;
 use crate::{anthropic, cause_name, event_record, identity, micros, openai};
 
 /// Feed events in receiver order, including the terminal event for every exchange.
@@ -22,6 +23,7 @@ pub struct ExchangeCapture<'a> {
     store: &'a mut ConversationStore,
     exchanges: HashMap<Uuid, Exchange>,
     retain_raw: bool,
+    inline_thinking: InlineThinking,
 }
 
 impl<'a> ExchangeCapture<'a> {
@@ -30,12 +32,18 @@ impl<'a> ExchangeCapture<'a> {
             store,
             exchanges: HashMap::new(),
             retain_raw: false,
+            inline_thinking: InlineThinking::default(),
         }
     }
 
     /// Raw chunks retain the original bytes, including any credentials.
     pub fn with_raw(mut self) -> Self {
         self.retain_raw = true;
+        self
+    }
+
+    pub fn with_inline_thinking(mut self, mode: InlineThinking) -> Self {
+        self.inline_thinking = mode;
         self
     }
 
@@ -82,6 +90,7 @@ impl<'a> ExchangeCapture<'a> {
                 Exchange {
                     started_us: ts_us,
                     protocol,
+                    inline_thinking: self.inline_thinking,
                     method: method.to_string(),
                     identity,
                     kind,
@@ -166,6 +175,7 @@ impl RequestKind {
 struct Exchange {
     started_us: i64,
     protocol: Protocol,
+    inline_thinking: InlineThinking,
     method: String,
     identity: Option<HarnessIdentity>,
     kind: RequestKind,
@@ -182,7 +192,7 @@ impl Exchange {
         if self.protocol == Protocol::Anthropic {
             anthropic::request::split(body, capture).map(|request| (request, None))
         } else {
-            openai::request::split(body, capture)
+            openai::request::split(body, self.inline_thinking, capture)
         }
     }
 
@@ -230,8 +240,13 @@ impl Exchange {
         }
         if let RequestKind::Pending(early) = &mut self.kind {
             if let Some(early) = early.take() {
-                let mut response =
-                    Response::start(self.protocol, &self.method, early.head, capture);
+                let mut response = Response::start(
+                    self.protocol,
+                    &self.method,
+                    self.inline_thinking,
+                    early.head,
+                    capture,
+                );
                 for (observed, bytes) in early.chunks {
                     response.push(&bytes, capture, observed);
                 }
@@ -271,7 +286,13 @@ impl Exchange {
                     ResponseHead::record(status.as_u16(), headers, content_headers, capture, ts_us);
                 match &mut self.kind {
                     RequestKind::Chat => {
-                        let response = Response::start(self.protocol, &self.method, head, capture);
+                        let response = Response::start(
+                            self.protocol,
+                            &self.method,
+                            self.inline_thinking,
+                            head,
+                            capture,
+                        );
                         self.response = Some(response);
                     }
                     RequestKind::Pending(early) => {
