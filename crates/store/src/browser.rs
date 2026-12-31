@@ -2,14 +2,17 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Params, Row, Transaction, params};
+use sha2::{Digest, Sha256};
 
-pub use crate::conversation::{SessionGroup, SessionRow, StepRow, TurnRow};
+pub use crate::conversation::{SectionRow, SessionGroup, SessionRow, StepRow, TurnRow};
 
 use crate::context::{ContextEntry, context_entries};
+use crate::reference::ReferenceTarget::Step;
+use crate::section::{read_sections, step_sections};
 use crate::stats::{StoreStats, read_store_stats};
 use crate::usage::{Responses, UsageTotals, read_usage};
 use crate::{blobs, indexed_size, schema};
@@ -58,6 +61,20 @@ pub struct TurnSummary {
     /// Content hash of the message that opened the turn.
     pub opening_message: Option<String>,
     pub usage: UsageTotals,
+}
+
+/// A part of stored content.
+pub struct BlobWindow {
+    pub offset: usize,
+    pub total: usize,
+    pub data: Vec<u8>,
+    /// The part as text, if it is UTF-8 without NUL bytes, which a page cannot show.
+    pub text: Option<String>,
+    /// Where the neighboring parts start.
+    pub previous: Option<usize>,
+    pub next: Option<usize>,
+    /// Whether the whole content matches its hash.
+    pub verified: bool,
 }
 
 /// Read everything that `page` asks for from one state of the store.
@@ -308,6 +325,32 @@ impl BrowserStore<'_> {
             .with_context(|| format!("step not found: {id}"))
     }
 
+    /// The reference that `step content` accepts.
+    pub fn step_reference(&self, step: &StepRow) -> Result<Option<String>> {
+        let format = |hash: &String| Step.format_reference(&step.kind, &step.step_id, hash);
+        step.content_hash.as_ref().map(format).transpose()
+    }
+
+    /// The exchange that recorded a step.
+    pub fn exchange_id(&self, step_id: &str) -> Result<String> {
+        let id = self.tx.query_row(
+            "SELECT exchange_id FROM step WHERE step_id = ?1",
+            [step_id],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn sections(&self, step_id: &str) -> Result<Vec<SectionRow>> {
+        step_sections(&self.tx, step_id)
+    }
+
+    pub fn section(&self, id: &str) -> Result<SectionRow> {
+        read_sections(&self.tx, "section_id = ?1", id)?
+            .pop()
+            .with_context(|| format!("section not found: {id}"))
+    }
+
     /// The results of these calls in any turn of their session.
     pub fn results(&self, session_id: &str, calls: &[&str]) -> Result<Vec<StepRow>> {
         if calls.is_empty() {
@@ -374,9 +417,14 @@ impl BrowserStore<'_> {
         Ok(hashes)
     }
 
-    /// The first entries of an opening context.
-    pub fn context_entries(&self, context_step_id: &str, limit: i64) -> Result<Vec<ContextEntry>> {
-        context_entries(&self.tx, context_step_id, Some(limit))
+    /// The entries of an opening context, starting after a position.
+    pub fn context_entries(
+        &self,
+        context_step_id: &str,
+        after: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<ContextEntry>> {
+        context_entries(&self.tx, context_step_id, after, Some(limit))
     }
 
     pub fn context_entry_count(&self, context_step_id: &str) -> Result<i64> {
@@ -406,7 +454,8 @@ impl BrowserStore<'_> {
         Ok(String::from_utf8(bytes).ok())
     }
 
-    /// The verified text stored under a hash, or `None` if it is longer than the limit.
+    /// The verified text stored under a hash, or `None` if it is longer than
+    /// the limit or not UTF-8.
     pub fn text_content(&self, hash: &str, max_bytes: i64) -> Result<Option<String>> {
         let relative = blobs::relative_path(hash)?;
         let size = indexed_size(&self.tx, hash, &relative)?
@@ -415,9 +464,76 @@ impl BrowserStore<'_> {
             return Ok(None);
         }
         let bytes = blobs::read(&self.root.join("blobs").join(relative), hash, size)?;
-        let text = String::from_utf8(bytes).with_context(|| format!("read blob {hash}"))?;
-        Ok(Some(text))
+        Ok(String::from_utf8(bytes).ok())
     }
+
+    /// Read the part of the content that holds an offset and check the hash of
+    /// the whole. Parts start at multiples of `size`. A character that crosses
+    /// into the next part belongs to the part where it starts.
+    pub fn window(&self, hash: &str, offset: usize, size: usize) -> Result<BlobWindow> {
+        let mut file = File::open(self.blob_path(hash)?)?;
+        let total = usize::try_from(file.metadata()?.len())?;
+        let start = offset.min(total.saturating_sub(1)) / size * size;
+        let previous = start.checked_sub(size);
+        let next = start + size;
+        let end = next.min(total);
+        // A character has up to three bytes on the other side of a boundary.
+        let first = start.saturating_sub(3);
+        let last = (end + 3).min(total);
+        let mut hasher = Sha256::new();
+        let mut bytes = Vec::new();
+        let mut position = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .with_context(|| format!("read blob {hash}"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            let from = first.clamp(position, position + read) - position;
+            let to = last.clamp(position, position + read) - position;
+            bytes.extend_from_slice(&buffer[from..to]);
+            position += read;
+        }
+        let end = end + crossing_bytes(&bytes, end - first);
+        let start = start + crossing_bytes(&bytes, start - first);
+        let data = bytes[start - first..end - first].to_vec();
+        let text = std::str::from_utf8(&data)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .map(str::to_owned);
+        Ok(BlobWindow {
+            offset: start,
+            total,
+            data,
+            text,
+            previous,
+            next: (end < total).then_some(next),
+            verified: blobs::hex(&hasher.finalize()) == hash,
+        })
+    }
+
+    /// The file of registered content.
+    pub fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+        let not_found = || format!("content not found: {hash}");
+        let relative = blobs::relative_path(hash).with_context(not_found)?;
+        indexed_size(&self.tx, hash, &relative)?.with_context(not_found)?;
+        let path = self.root.join("blobs").join(relative);
+        ensure!(path.is_file(), "the file of blob {hash} is missing");
+        Ok(path)
+    }
+}
+
+/// How many bytes from a position on belong to a character that starts before it.
+fn crossing_bytes(bytes: &[u8], at: usize) -> usize {
+    (1..=3.min(at))
+        .find_map(|before| {
+            let valid = bytes[at - before..].utf8_chunks().next()?.valid();
+            valid.chars().next()?.len_utf8().checked_sub(before)
+        })
+        .unwrap_or(0)
 }
 
 fn session_ids(sessions: &[SessionRow]) -> Result<String> {

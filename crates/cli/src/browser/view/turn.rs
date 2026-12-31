@@ -8,7 +8,7 @@ use threadline_store::browser::StepRow;
 
 use super::super::content::{
     MixedContent, can_hold_images, parse_mixed_content, pretty_json, render_compaction,
-    render_markdown, render_mixed,
+    render_markdown, render_mixed, starts_with_parts,
 };
 use super::*;
 
@@ -16,7 +16,7 @@ const PREVIEW: u64 = 2048;
 const TOOL_PREVIEW: u64 = 16 * 1024;
 const CONTEXT_PREVIEW: i64 = 50;
 
-const OPAQUE_THINKING: &str = "OpaqueThinking";
+pub(super) const OPAQUE_THINKING: &str = "OpaqueThinking";
 const STEP_KINDS: [&str; 21] = [
     "UserContext",
     "UserMessage",
@@ -72,9 +72,7 @@ pub fn turn(
             .push(result);
     }
     let opaque = store.opaque_thinking(id)?;
-    let claude_code = store
-        .user_agent(&turn.session_id)?
-        .is_some_and(|agent| agent.starts_with("claude-cli"));
+    let claude_code = is_claude_code(store, &turn.session_id)?;
     let session = format!("/sessions/{}", turn.session_id);
     let shown_size = size.to_string();
     let content = html! {
@@ -87,7 +85,7 @@ pub fn turn(
             (kind_badge(&turn.kind)) (badge(&turn.status))
             @if let Some(reason) = &turn.end_reason { (badge(reason)) }
         }
-        (identity("Turn", id))
+        (identity("Turn", id, None))
         p class="muted" {
             (timestamp(turn.started_ts_us))
             @if let Some(end) = turn.ended_ts_us { " → " (timestamp(end)) }
@@ -128,13 +126,18 @@ pub fn turn(
     Ok(layout(store.root(), "Turn", content))
 }
 
+pub(super) fn is_claude_code(store: &BrowserStore<'_>, session_id: &str) -> Result<bool> {
+    let user_agent = store.user_agent(session_id)?;
+    Ok(user_agent.is_some_and(|agent| agent.starts_with("claude-cli")))
+}
+
 /// The full content of a step, which the script puts in place of the preview.
 pub fn full_step_content(store: &BrowserStore<'_>, id: &str) -> Result<Markup> {
     let step = store.step(id)?;
     let hash = step.content_hash.context("the step has no content")?;
     let text = store
         .text_content(&hash, MAX_DISPLAYED)?
-        .context("the content is too long to display")?;
+        .context("the content is too long to display or not text")?;
     if can_hold_images(&step.kind)
         && let Some(mixed) = parse_mixed_content(&text)
     {
@@ -165,11 +168,8 @@ fn preview(store: &BrowserStore<'_>, kind: &str, hash: &str) -> Result<Option<Pr
     let Some(text) = store.preview(hash, limit)? else {
         return Ok(None);
     };
-    let objects = text
-        .strip_prefix('[')
-        .is_some_and(|rest| rest.trim_start().starts_with('{'));
-    if objects
-        && can_hold_images(kind)
+    if can_hold_images(kind)
+        && starts_with_parts(&text)
         && let Some(whole) = store.text_content(hash, MAX_DISPLAYED)?
         && let Some(mut content) = parse_mixed_content(&whole)
     {
@@ -192,7 +192,7 @@ fn step_card(store: &BrowserStore<'_>, step: &StepRow, claude_code: bool) -> Res
     }
     if step.kind == "UserContext" {
         return Ok(html! {
-            (step_head(step))
+            (step_head(step, "Open step"))
             (opening_context(store, &step.step_id, claude_code)?)
         });
     }
@@ -215,7 +215,7 @@ fn step_card(store: &BrowserStore<'_>, step: &StepRow, claude_code: bool) -> Res
         None => html! { p class="empty" { "No text content." } },
     };
     Ok(html! {
-        (step_head(step))
+        (step_head(step, if step.kind == "ToolCall" { "Open call" } else { "Open step" }))
         div class="step-preview" data-preview { (shown) }
         (full_disclosure(step, &preview))
     })
@@ -225,7 +225,7 @@ fn step_card(store: &BrowserStore<'_>, step: &StepRow, claude_code: bool) -> Res
 fn result_card(store: &BrowserStore<'_>, result: &StepRow) -> Result<Markup> {
     let preview = step_preview(store, result)?;
     Ok(html! {
-        (step_head(result))
+        (step_head(result, "Open result"))
         div class="step-preview" data-preview {
             @match &preview {
                 Some(Preview::Text(text)) => (verbatim(text)),
@@ -237,20 +237,27 @@ fn result_card(store: &BrowserStore<'_>, result: &StepRow) -> Result<Markup> {
     })
 }
 
-fn step_head(step: &StepRow) -> Markup {
+fn step_head(step: &StepRow, link: &str) -> Markup {
     html! {
         div class="step-head" {
             @if let Some(seq) = step.seq { span class="seq" { "#" (seq) } }
-            div class="badges" {
-                (badge(&step.kind)) (badge(&step.direction))
-                @if step.provenance != "observed" { (badge(&step.provenance)) }
-                @if let Some(model) = &step.served_model { (badge(model)) }
-                @if let Some(provider_type) = &step.provider_type { (badge(provider_type)) }
-            }
+            (step_badges(step))
+            a href={ "/steps/" (step.step_id) } { (link) }
         }
         div class="muted" {
             (timestamp(step.ts_us))
             @if let Some(bytes) = step.bytes { " · " (bytes) " bytes" }
+        }
+    }
+}
+
+pub(super) fn step_badges(step: &StepRow) -> Markup {
+    html! {
+        div class="badges" {
+            (badge(&step.kind)) (badge(&step.direction))
+            @if step.provenance != "observed" { (badge(&step.provenance)) }
+            @if let Some(model) = &step.served_model { (badge(model)) }
+            @if let Some(provider_type) = &step.provider_type { (badge(provider_type)) }
         }
     }
 }
@@ -266,11 +273,17 @@ fn full_disclosure(step: &StepRow, preview: &Option<Preview>) -> Markup {
     };
     html! {
         @if cut && bytes > MAX_DISPLAYED {
-            p class="notice" { "This content is longer than 32 MiB and cannot be shown in full." }
+            p class="notice" {
+                "This content is longer than 32 MiB. "
+                a href={ "/steps/" (step.step_id) } { "Open step" } " to read it in parts."
+            }
         } @else if cut {
             details class="full-content" data-full-url={ "/steps/" (step.step_id) "/content" } {
                 summary { "Show full content · " (tokens(Some(bytes))) " bytes" }
-                div data-full-target { noscript { "The full content needs JavaScript." } }
+                div data-full-target {
+                    "Full content is available. "
+                    a href={ "/steps/" (step.step_id) } { "Open step" }
+                }
             }
         }
     }
@@ -280,7 +293,7 @@ fn is_provider_step(kind: &str) -> bool {
     kind.starts_with("Provider") || kind == "RedactedThinking"
 }
 
-fn render_text(kind: &str, text: &str) -> Markup {
+pub(super) fn render_text(kind: &str, text: &str) -> Markup {
     match kind {
         "CompactionSummary" => render_compaction(text),
         "UserMessage" | "Thinking" | "InlineThinking" | "Prose" => render_markdown(text),
@@ -296,13 +309,15 @@ fn render_text(kind: &str, text: &str) -> Markup {
     }
 }
 
-fn verbatim(text: &str) -> Markup {
-    html! { pre class="text" tabindex="0" { (text) } }
+pub(super) fn verbatim(text: &str) -> Markup {
+    // HTML drops the first line break in a `pre`.
+    let line_break = text.starts_with(['\n', '\r']).then_some("\n");
+    html! { pre class="text" tabindex="0" { (line_break.unwrap_or_default()) (text) } }
 }
 
 fn opening_context(store: &BrowserStore<'_>, step_id: &str, claude_code: bool) -> Result<Markup> {
     let count = store.context_entry_count(step_id)?;
-    let entries = store.context_entries(step_id, CONTEXT_PREVIEW)?;
+    let entries = store.context_entries(step_id, None, CONTEXT_PREVIEW)?;
     let opaque = store.recalled_opaque_thinking(step_id)?;
     Ok(html! {
         details class="opening-context" {
@@ -320,13 +335,17 @@ fn opening_context(store: &BrowserStore<'_>, step_id: &str, claude_code: bool) -
                         div class="step-head" {
                             span class="seq" { "#" (entry.position) }
                             div class="badges" { (badge(&entry.kind)) (badge(&entry.provenance)) }
+                            a href={ "/steps/" (entry.target_step_id) } { "Open step" }
                         }
                         (recalled_step(store, entry, claude_code)?)
                     }
                 }
             }
             @if count > CONTEXT_PREVIEW {
-                p class="context-more" { "Showing the first " (CONTEXT_PREVIEW) " of " (count) " steps." }
+                p class="context-more" {
+                    "Showing the first " (CONTEXT_PREVIEW) " of " (count) " steps. "
+                    a href={ "/steps/" (step_id) } { "Browse all context references" }
+                }
             }
         }
     })
@@ -365,7 +384,7 @@ fn size(bytes: usize) -> String {
     tokens(i64::try_from(bytes).ok())
 }
 
-fn signature(store: &BrowserStore<'_>, hash: &str) -> Result<Option<Signature>> {
+pub(super) fn signature(store: &BrowserStore<'_>, hash: &str) -> Result<Option<Signature>> {
     let block = store.text_content(hash, MAX_DISPLAYED)?;
     Ok(block.as_deref().and_then(Signature::of_block))
 }
@@ -389,6 +408,31 @@ fn opaque_summary(store: &BrowserStore<'_>, hashes: &[String], noun: &str) -> Re
 }
 
 /// What the signature tells, in place of the text that did not arrive.
+pub(super) fn opaque_facts(
+    step: &StepRow,
+    signature: Option<&Signature>,
+    claude_code: bool,
+) -> Markup {
+    html! {
+        p class="opaque-note" {
+            "The provider delivered this thinking block as a signature without text, so there is no reasoning text to display."
+            (opaque_why(&step.step_id, claude_code))
+        }
+        dl class="facts opaque-facts" {
+            @if let Some(signature) = signature {
+                (fact("Signature bytes received", size(signature.received_bytes)))
+                (fact("Opaque payload bytes", signature.opaque_bytes.map_or("not decodable".to_owned(), size)))
+                @if let Some(label) = &signature.label { (fact("Signature label", label)) }
+                @if let Some(prefix) = &signature.prefix { (fact("Relay prefix", prefix)) }
+                @if let Some(relay) = &signature.relay { (fact("Relay endpoint", relay)) }
+            } @else { (fact("Signature", "not readable")) }
+            @if step.reasoning_tokens.is_some() {
+                (fact("Response reasoning tokens", tokens(step.reasoning_tokens)))
+            }
+        }
+    }
+}
+
 fn opaque_card(store: &BrowserStore<'_>, step: &StepRow, claude_code: bool) -> Result<Markup> {
     let content = match &step.content_hash {
         Some(hash) => store.text_content(hash, MAX_DISPLAYED)?,
@@ -396,24 +440,9 @@ fn opaque_card(store: &BrowserStore<'_>, step: &StepRow, claude_code: bool) -> R
     };
     let signature = content.as_deref().and_then(Signature::of_block);
     Ok(html! {
-        (step_head(step))
+        (step_head(step, "Open step"))
         div class="step-preview" data-preview {
-            p class="opaque-note" {
-                "The provider delivered this thinking block as a signature without text, so there is no reasoning text to display."
-                (opaque_why(&step.step_id, claude_code))
-            }
-            dl class="facts opaque-facts" {
-                @if let Some(signature) = &signature {
-                    (fact("Signature bytes received", size(signature.received_bytes)))
-                    (fact("Opaque payload bytes", signature.opaque_bytes.map_or("not decodable".to_owned(), size)))
-                    @if let Some(label) = &signature.label { (fact("Signature label", label)) }
-                    @if let Some(prefix) = &signature.prefix { (fact("Relay prefix", prefix)) }
-                    @if let Some(relay) = &signature.relay { (fact("Relay endpoint", relay)) }
-                } @else { (fact("Signature", "not readable")) }
-                @if step.reasoning_tokens.is_some() {
-                    (fact("Response reasoning tokens", tokens(step.reasoning_tokens)))
-                }
-            }
+            (opaque_facts(step, signature.as_ref(), claude_code))
             @if let Some(content) = &content {
                 details class="provider-step" {
                     summary { "Show signed block" }

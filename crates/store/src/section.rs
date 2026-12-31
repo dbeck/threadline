@@ -4,6 +4,7 @@ use anyhow::Result;
 use rusqlite::Transaction;
 
 use crate::context::opening_context_id;
+use crate::conversation::SectionRow;
 use crate::reference::ReferenceTarget::Section;
 use crate::schema;
 use crate::step::{recorded_turn_id, validate_id};
@@ -56,27 +57,29 @@ pub fn turn_sections_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<Turn
     })
 }
 
-pub(super) struct StoredSection {
-    pub section_id: String,
-    pub position: i64,
-    pub kind: String,
-    pub content_hash: Option<String>,
-    pub bytes: Option<i64>,
+pub(super) fn step_sections(tx: &Transaction<'_>, owner: &str) -> Result<Vec<SectionRow>> {
+    read_sections(tx, "step_id = ?1 ORDER BY position, section_id", owner)
 }
 
-pub(super) fn step_sections(tx: &Transaction<'_>, owner: &str) -> Result<Vec<StoredSection>> {
-    let mut statement = tx.prepare(
-        "SELECT section_id, position, kind, content_hash, bytes FROM section
-         WHERE step_id = ?1 ORDER BY position, section_id",
-    )?;
-    let mut rows = statement.query([owner])?;
+pub(super) fn read_sections(
+    tx: &Transaction<'_>,
+    selection: &str,
+    id: &str,
+) -> Result<Vec<SectionRow>> {
+    let mut statement = tx.prepare(&format!(
+        "SELECT section_id, step_id, parent_id, position, kind, content_hash, bytes FROM section
+         WHERE {selection}"
+    ))?;
+    let mut rows = statement.query([id])?;
     let mut sections = Vec::new();
     while let Some(row) = rows.next()? {
         let section_id: String = row.get("section_id")?;
         let kind: String = row.get("kind")?;
         Section.validate_fields(&kind, &section_id)?;
-        sections.push(StoredSection {
+        sections.push(SectionRow {
             section_id,
+            step_id: row.get("step_id")?,
+            parent_id: row.get("parent_id")?,
             position: row.get("position")?,
             kind,
             content_hash: row.get("content_hash")?,

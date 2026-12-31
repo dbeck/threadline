@@ -75,7 +75,7 @@ pub fn turn_details(root: impl AsRef<Path>, turn_id: &str) -> Result<TurnDetails
         .next()?
         .with_context(|| format!("no recorded turn matches {turn_id}"))?;
     let recalled_steps = find_opening_context(&tx, turn_id)?
-        .map(|id| context_entries(&tx, &id, None))
+        .map(|id| context_entries(&tx, &id, None, None))
         .transpose()?
         .map(|entries| entries.len());
     Ok(TurnDetails {

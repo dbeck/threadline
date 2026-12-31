@@ -3,6 +3,7 @@
 mod content;
 mod view;
 
+use std::fs::File;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -10,10 +11,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST,
+    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::uri::Authority;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
@@ -25,6 +27,7 @@ use serde::Deserialize;
 use threadline_store::browser::{BrowserStore, read_page};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio_util::io::ReaderStream;
 
 const CSS: &str = include_str!("browser/assets/browser.css");
 const JS: &str = include_str!("browser/assets/browser.js");
@@ -86,8 +89,12 @@ fn router(root: PathBuf, address: SocketAddr) -> Router {
         .route("/sessions", get(sessions))
         .route("/sessions/{id}", get(session))
         .route("/turns/{id}", get(turn))
+        .route("/steps/{id}", get(step))
         .route("/steps/{id}/content", get(step_content))
         .route("/steps/{id}/images/{index}", get(image))
+        .route("/sections/{id}", get(section))
+        .route("/blobs/{hash}", get(blob))
+        .route("/blobs/{hash}/download", get(download))
         .route("/assets/browser.css", get(css))
         .route("/assets/browser.js", get(js))
         .fallback(not_found)
@@ -173,33 +180,95 @@ async fn image(
     State(state): State<AppState>,
     UrlPath((id, index)): UrlPath<(String, usize)>,
 ) -> Response {
-    let root = state.root.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        read_page(&root, |store| {
-            let step = store.step(&id)?;
-            ensure!(content::can_hold_images(&step.kind), "image not found");
-            let hash = step.content_hash.context("the step has no content")?;
-            let text = store.text_content(&hash, view::MAX_DISPLAYED)?;
-            content::image(&text.context("the content is too long to display")?, index)
-        })
-    })
-    .await;
-    match result {
-        Ok(Ok((mime, bytes))) => ([(CONTENT_TYPE, mime)], bytes).into_response(),
-        Ok(Err(error)) => {
-            let message = format!("{error:#}");
-            error_page(
-                StatusCode::NOT_FOUND,
-                &state.root,
-                "Browser error",
-                &message,
-            )
-        }
-        Err(error) => {
-            let status = StatusCode::INTERNAL_SERVER_ERROR;
-            error_page(status, &state.root, "Browser error", &error.to_string())
-        }
+    let image = read_file(state, move |store| {
+        let step = store.step(&id)?;
+        let text = match &step.content_hash {
+            Some(hash) if content::can_hold_images(&step.kind) => {
+                store.text_content(hash, view::MAX_DISPLAYED)?
+            }
+            _ => None,
+        };
+        content::image(&text.context("image not found")?, index).context("image not found")
+    });
+    match image.await {
+        Ok((mime, bytes)) => ([(CONTENT_TYPE, mime)], bytes).into_response(),
+        Err(response) => response,
     }
+}
+
+#[derive(Deserialize)]
+struct ContentQuery {
+    #[serde(default)]
+    offset: usize,
+    after: Option<i64>,
+}
+
+async fn step(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<ContentQuery>,
+) -> Response {
+    run(state, move |store| {
+        view::step(store, &id, query.offset, query.after)
+    })
+    .await
+}
+
+async fn section(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<ContentQuery>,
+) -> Response {
+    run(state, move |store| view::section(store, &id, query.offset)).await
+}
+
+async fn blob(
+    State(state): State<AppState>,
+    UrlPath(hash): UrlPath<String>,
+    Query(query): Query<ContentQuery>,
+) -> Response {
+    run(state, move |store| view::blob(store, &hash, query.offset)).await
+}
+
+async fn download(State(state): State<AppState>, UrlPath(hash): UrlPath<String>) -> Response {
+    let name = format!("attachment; filename=\"{hash}.bin\"");
+    let file = read_file(state, move |store| Ok(File::open(store.blob_path(&hash)?)?));
+    match file.await {
+        Ok(file) => {
+            let bytes = ReaderStream::new(tokio::fs::File::from_std(file));
+            let headers = [
+                (CONTENT_TYPE, "application/octet-stream".to_owned()),
+                (CONTENT_DISPOSITION, name),
+            ];
+            (headers, Body::from_stream(bytes)).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// Read something other than a page on a blocking thread.
+async fn read_file<T, F>(state: AppState, read: F) -> Result<T, Response>
+where
+    T: Send + 'static,
+    F: FnOnce(&BrowserStore<'_>) -> Result<T> + Send + 'static,
+{
+    let root = state.root.clone();
+    let result = tokio::task::spawn_blocking(move || read_page(&root, read)).await;
+    let message = match result {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) => error.to_string(),
+    };
+    Err(read_error(&state.root, &message))
+}
+
+fn read_error(root: &Path, message: &str) -> Response {
+    let status = if message.contains("not found") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    error_page(status, root, "Browser error", message)
 }
 
 async fn css() -> Response {
@@ -236,12 +305,7 @@ where
         Ok(Err(error)) => format!("{error:#}"),
         Err(error) => error.to_string(),
     };
-    let status = if message.contains("not found") {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    };
-    error_page(status, &state.root, "Browser error", &message)
+    read_error(&state.root, &message)
 }
 
 fn error_page(status: StatusCode, root: &Path, title: &str, message: &str) -> Response {

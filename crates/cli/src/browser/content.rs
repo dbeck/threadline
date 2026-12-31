@@ -46,6 +46,12 @@ pub fn can_hold_images(kind: &str) -> bool {
     matches!(kind, "UserMessage" | "SystemMessage" | "ToolResult")
 }
 
+/// Whether a text can be a JSON array of message parts.
+pub fn starts_with_parts(text: &str) -> bool {
+    text.strip_prefix('[')
+        .is_some_and(|rest| rest.trim_start().starts_with('{'))
+}
+
 pub fn parse_mixed_content(text: &str) -> Option<MixedContent> {
     let Value::Array(parts) = serde_json::from_str(text).ok()? else {
         return None;

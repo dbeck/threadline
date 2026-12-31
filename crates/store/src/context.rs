@@ -31,7 +31,7 @@ pub fn turn_context_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<TurnC
     let tx = db.transaction()?;
     let turn_id = recorded_turn_id(&tx, turn_id)?;
     let context_step_id = opening_context_id(&tx, &turn_id)?;
-    let entries = context_entries(&tx, &context_step_id, None)?;
+    let entries = context_entries(&tx, &context_step_id, None, None)?;
     Ok(TurnContext {
         turn_id,
         context_step_id,
@@ -60,20 +60,22 @@ pub(super) fn find_opening_context(tx: &Transaction<'_>, turn_id: &str) -> Resul
     Ok(Some(id))
 }
 
-/// Read the entries in order, up to a limit if there is one.
+/// Read the entries in order, starting after a position and up to a limit.
 pub(super) fn context_entries(
     tx: &Transaction<'_>,
     context_step_id: &str,
+    after: Option<i64>,
     limit: Option<i64>,
 ) -> Result<Vec<ContextEntry>> {
     let mut statement = tx.prepare(
         "SELECT e.context_entry_id, e.position, e.kind, e.target_id, e.content_hash,
                 e.provenance, t.kind AS target_kind, t.content_hash AS target_hash
          FROM context_entry AS e LEFT JOIN step AS t ON t.step_id = e.target_id
-         WHERE e.step_id = ?1 ORDER BY e.position, e.context_entry_id
-         LIMIT coalesce(?2, -1)",
+         WHERE e.step_id = ?1 AND (?2 IS NULL OR e.position > ?2)
+         ORDER BY e.position, e.context_entry_id
+         LIMIT coalesce(?3, -1)",
     )?;
-    let mut rows = statement.query(params![context_step_id, limit])?;
+    let mut rows = statement.query(params![context_step_id, after, limit])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
         let context_entry_id: String = row.get("context_entry_id")?;

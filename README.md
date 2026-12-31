@@ -217,8 +217,14 @@ A turn page shows the steps in order, with filters for kind and direction. Tool
 results appear under their calls, and the opening context lists the steps recalled
 from earlier turns. Messages are rendered as Markdown with their embedded images.
 Nothing is loaded from other addresses. Long content is cut, and **Show full
-content** loads the rest, which needs JavaScript. Content over 32 MiB has only the
-preview.
+content** loads the rest. Without JavaScript, or if the content is over 32 MiB, open
+the step to read it.
+
+Every step, section and stored content has a page of its own. A step page shows the
+recorded metadata, the reference for `step content` and the ID for `exchange show`,
+which needs a recording made with `--raw`. Content is shown in parts of 128 KiB,
+binary data as hexadecimal. The page checks the whole content against its hash and
+offers the original bytes as a download.
 
 Some thinking arrives only as a signature without text. The page then shows the
 size and label of the signature and explains how to ask for readable summaries.

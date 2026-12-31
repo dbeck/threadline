@@ -74,7 +74,7 @@ body { margin: 0; line-height: 1.52; }
 a { color: var(--accent); text-underline-offset: 0.18em; }
 a:hover { text-decoration-thickness: 2px; }
 button, select { font: inherit; }
-button {
+button, .button {
   min-height: 44px;
   padding: 0.5rem 0.85rem;
   border: 1px solid var(--accent);
@@ -153,7 +153,7 @@ footer {
   padding: 0.6rem;
 }
 .skip:focus { top: 1rem; }
-.hero, .usage, .error {
+.hero, .usage, .content, .error {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 0.6rem;
@@ -168,6 +168,7 @@ footer {
   padding: 0.65rem 0.8rem;
   border-radius: 0.2rem;
 }
+.error-text { color: var(--error); }
 .empty { color: var(--muted); font-style: italic; }
 .error { border-color: var(--error); }
 .metrics {
@@ -186,6 +187,7 @@ footer {
 .metrics dd { font-size: 1.25rem; }
 .metrics.small dd { font-size: 1rem; }
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.55rem; }
+.facts.metadata { grid-template-columns: repeat(auto-fit, minmax(245px, 1fr)); }
 .rows, .steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.65rem; }
 .row-card, .step {
   min-width: 0;
@@ -280,6 +282,8 @@ footer {
 .badges a.badge { text-decoration: none; }
 .badges a.badge:hover, .badges a.badge:focus-visible { text-decoration: underline; }
 .badge {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: inline-block;
   border: 1px solid var(--line);
   border-radius: 999px;
@@ -307,6 +311,7 @@ footer {
   padding: 0.75rem;
   tab-size: 2;
 }
+.text.hex { white-space: pre; overflow-wrap: normal; }
 .markdown { overflow-wrap: anywhere; }
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }

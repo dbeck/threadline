@@ -20,7 +20,8 @@ threadline-capture = { path = "../capture" }
 threadline-store = { path = "../store" }
 threadline-transport = { path = "../transport" }
 time = { version = "0.3", features = ["formatting"] }
-tokio = { version = "1", features = ["net", "rt", "macros", "signal", "sync"] }
+tokio = { version = "1", features = ["fs", "net", "rt", "macros", "signal", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
 uuid = "1"
 
 [dev-dependencies]

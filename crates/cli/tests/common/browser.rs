@@ -1,10 +1,11 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use threadline_store::Store;
 
@@ -67,13 +68,32 @@ impl Browser {
             .position(|part| part == b"\r\n\r\n")
             .unwrap();
         let body = response.split_off(end + 4);
-        (String::from_utf8(response).unwrap().to_lowercase(), body)
+        let head = String::from_utf8(response).unwrap().to_lowercase();
+        if head.contains("transfer-encoding: chunked") {
+            return (head, join_chunks(&body));
+        }
+        (head, body)
     }
 
     pub fn page(&self, path: &str) -> String {
         let (head, body) = self.send("GET", path, &self.address);
         assert!(head.starts_with("http/1.1 200"), "{path}: {head}\n{body}");
         body
+    }
+}
+
+fn join_chunks(mut body: &[u8]) -> Vec<u8> {
+    let mut joined = Vec::new();
+    loop {
+        let end = body.windows(2).position(|part| part == b"\r\n").unwrap();
+        let size = std::str::from_utf8(&body[..end]).unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        if size == 0 {
+            return joined;
+        }
+        let chunk = &body[end + 2..];
+        joined.extend_from_slice(&chunk[..size]);
+        body = &chunk[size + 2..];
     }
 }
 
@@ -222,4 +242,109 @@ pub async fn exchange(
     client.read_to_end(&mut received).await?;
     assert!(received.ends_with(answer.as_bytes()));
     Ok(())
+}
+
+pub fn assert_shows(page: &str, expected: &[&str]) {
+    for text in expected {
+        assert!(page.contains(text), "{text}: {page}");
+    }
+}
+
+pub fn assert_in_order(page: &str, expected: &[&str]) {
+    let mut rest = page;
+    for text in expected {
+        let at = rest.find(text).unwrap_or_else(|| panic!("{text}: {page}"));
+        rest = &rest[at + text.len()..];
+    }
+}
+
+/// A store with the work turn `t`.
+pub fn turn() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.session("s", 1);
+    fixture.turn("t", "s", 1, "work", "completed", 1);
+    fixture
+}
+
+pub fn answers(fixture: &Fixture, result: &str, call: &str) {
+    fixture.set(result, &format!("parent_id = '{call}'"));
+}
+
+/// The hash of a step's content and the path of its file.
+pub fn blob(fixture: &Fixture, step: &str) -> (String, PathBuf) {
+    let sql = "SELECT content_hash FROM step WHERE step_id = ?1";
+    let hash: String = fixture.db.query_row(sql, [step], |row| row.get(0)).unwrap();
+    let blobs = fixture.dir.path().join("blobs");
+    let path = blobs.join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    (hash, path)
+}
+
+pub struct Recording {
+    pub dir: TempDir,
+    pub origin: tokio::net::TcpListener,
+    pub proxy: proxy::Proxy,
+    pub path: &'static str,
+}
+
+impl Recording {
+    pub async fn start(protocol: &str, path: &'static str, raw: bool) -> anyhow::Result<Self> {
+        let dir = tempdir()?;
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let routes = [(protocol, format!("http://{}", origin.local_addr()?))];
+        let proxy = proxy::Proxy::record_protocols(dir.path(), &routes, raw, None).await?;
+        Ok(Self {
+            dir,
+            origin,
+            proxy,
+            path,
+        })
+    }
+
+    pub async fn send(&self, messages: &Value, answer: &Value) -> anyhow::Result<()> {
+        let request = json!({"model": "m", "max_tokens": 9, "messages": messages}).to_string();
+        let address = self.proxy.addresses[0];
+        exchange(
+            address,
+            &self.origin,
+            self.path,
+            &request,
+            &answer.to_string(),
+        )
+        .await
+    }
+
+    pub async fn finish(self) -> anyhow::Result<Recorded> {
+        self.proxy.stop().await?;
+        Ok(Recorded {
+            browser: Browser::start(self.dir.path()),
+            dir: self.dir,
+        })
+    }
+}
+
+pub struct Recorded {
+    pub browser: Browser,
+    pub dir: TempDir,
+}
+
+impl Recorded {
+    pub fn one(&self, sql: &str) -> String {
+        let db = Connection::open(self.dir.path().join("store.db")).unwrap();
+        db.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    pub fn step(&self, kind: &str) -> String {
+        self.one(&format!("SELECT step_id FROM step WHERE kind = '{kind}'"))
+    }
+
+    /// The pages of the work turns.
+    pub fn pages(&self) -> Vec<String> {
+        let ids = self.one(
+            "SELECT group_concat(turn_id) FROM
+                            (SELECT turn_id FROM turn WHERE kind = 'work' ORDER BY seq)",
+        );
+        ids.split(',')
+            .map(|id| self.browser.page(&format!("/turns/{id}")))
+            .collect()
+    }
 }

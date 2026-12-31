@@ -1,5 +1,7 @@
+mod step;
 mod turn;
 
+pub use step::{blob, section, step};
 pub use turn::{full_step_content, turn};
 
 use std::path::Path;
@@ -156,12 +158,12 @@ pub fn session(
     let content = html! {
         (breadcrumbs(&[("Overview", Some("/")), ("Sessions", Some("/sessions")), ("Session", None)]))
         h1 { "Session " (short(&session.session_id)) }
-        (identity("Threadline session", &session.session_id))
-        @if let Some(id) = &session.harness_id { (identity("Harness session", id)) }
+        (identity("Threadline session", &session.session_id, None))
+        @if let Some(id) = &session.harness_id { (identity("Harness session", id, None)) }
         @if let Some(group) = &session.group {
-            (identity("Claude Code session", &group.session_id))
-            @if let Some(device) = &group.device_id { (identity("Claude Code device", device)) }
-            @if let Some(account) = &group.account_uuid { (identity("Claude Code account", account)) }
+            (identity("Claude Code session", &group.session_id, None))
+            @if let Some(device) = &group.device_id { (identity("Claude Code device", device, None)) }
+            @if let Some(account) = &group.account_uuid { (identity("Claude Code account", account, None)) }
         }
         dl class="facts" {
             (fact("Started", timestamp(session.started_ts_us)))
@@ -480,11 +482,11 @@ fn badge(value: &str) -> Markup {
     html! { span class="badge" { (value) } }
 }
 
-fn identity(label: &str, value: &str) -> Markup {
+fn identity(label: &str, value: &str, url: Option<&str>) -> Markup {
     html! {
         div class="identity" {
             span class="identity-label" { (label) }
-            code { (value) }
+            @if let Some(url) = url { a href=(url) { code { (value) } } } @else { code { (value) } }
             button type="button" class="copy" data-copy=(value) aria-label={ "Copy " (label) } { "Copy" }
         }
     }

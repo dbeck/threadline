@@ -67,7 +67,7 @@
     if (details.dataset.loaded) return;
     const target = details.querySelector("[data-full-target]");
     if (!target) return;
-    target.textContent = "";
+    target.querySelector(".load-error")?.remove();
     details.dataset.loaded = "loading";
     details.setAttribute("aria-busy", "true");
     try {
@@ -79,7 +79,10 @@
       details.dataset.loaded = "true";
     } catch (_) {
       const message = "The full content could not be loaded. Close and open it to try again.";
-      target.textContent = message;
+      const error = document.createElement("p");
+      error.className = "load-error";
+      error.textContent = message;
+      target.prepend(error);
       announce(message);
       delete details.dataset.loaded;
       showPreview();

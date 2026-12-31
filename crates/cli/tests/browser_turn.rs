@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
-use tempfile::tempdir;
 
 #[allow(dead_code)]
 #[path = "common/browser.rs"]
@@ -9,7 +8,9 @@ mod fixture;
 #[allow(dead_code)]
 #[path = "common/proxy.rs"]
 mod proxy;
-use fixture::{Browser, Fixture, exchange, follow, next_page};
+use fixture::{
+    Recording, answers, assert_in_order, assert_shows, blob, exchange, follow, next_page, turn,
+};
 
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -34,114 +35,9 @@ fn cards(page: &str) -> Vec<&str> {
         .collect()
 }
 
-fn assert_shows(page: &str, expected: &[&str]) {
-    for text in expected {
-        assert!(page.contains(text), "{text}: {page}");
-    }
-}
-
-fn assert_in_order(page: &str, expected: &[&str]) {
-    let mut rest = page;
-    for text in expected {
-        let at = rest.find(text).unwrap_or_else(|| panic!("{text}: {page}"));
-        rest = &rest[at + text.len()..];
-    }
-}
-
-/// A store with the work turn `t`.
-fn turn() -> Fixture {
-    let fixture = Fixture::new();
-    fixture.session("s", 1);
-    fixture.turn("t", "s", 1, "work", "completed", 1);
-    fixture
-}
-
-fn answers(fixture: &Fixture, result: &str, call: &str) {
-    fixture.set(result, &format!("parent_id = '{call}'"));
-}
-
-/// The hash of a step's content and the path of its file.
-fn blob(fixture: &Fixture, step: &str) -> (String, std::path::PathBuf) {
-    let sql = "SELECT content_hash FROM step WHERE step_id = ?1";
-    let hash: String = fixture.db.query_row(sql, [step], |row| row.get(0)).unwrap();
-    let blobs = fixture.dir.path().join("blobs");
-    let path = blobs.join(&hash[..2]).join(&hash[2..4]).join(&hash);
-    (hash, path)
-}
-
-struct Recording {
-    dir: tempfile::TempDir,
-    origin: tokio::net::TcpListener,
-    proxy: proxy::Proxy,
-    path: &'static str,
-}
-
-impl Recording {
-    async fn start(protocol: &str, path: &'static str) -> anyhow::Result<Self> {
-        let dir = tempdir()?;
-        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let routes = [(protocol, format!("http://{}", origin.local_addr()?))];
-        let proxy = proxy::Proxy::record_protocols(dir.path(), &routes, false, None).await?;
-        Ok(Self {
-            dir,
-            origin,
-            proxy,
-            path,
-        })
-    }
-
-    async fn send(&self, messages: &Value, answer: &Value) -> anyhow::Result<()> {
-        let request = json!({"model": "m", "max_tokens": 9, "messages": messages}).to_string();
-        let address = self.proxy.addresses[0];
-        exchange(
-            address,
-            &self.origin,
-            self.path,
-            &request,
-            &answer.to_string(),
-        )
-        .await
-    }
-
-    async fn finish(self) -> anyhow::Result<Recorded> {
-        self.proxy.stop().await?;
-        Ok(Recorded {
-            browser: Browser::start(self.dir.path()),
-            dir: self.dir,
-        })
-    }
-}
-
-struct Recorded {
-    browser: Browser,
-    dir: tempfile::TempDir,
-}
-
-impl Recorded {
-    fn one(&self, sql: &str) -> String {
-        let db = rusqlite::Connection::open(self.dir.path().join("store.db")).unwrap();
-        db.query_row(sql, [], |row| row.get(0)).unwrap()
-    }
-
-    fn step(&self, kind: &str) -> String {
-        self.one(&format!("SELECT step_id FROM step WHERE kind = '{kind}'"))
-    }
-
-    /// The pages of the work turns.
-    fn pages(&self) -> Vec<String> {
-        let ids = self.one(
-            "SELECT group_concat(turn_id) FROM
-                            (SELECT turn_id FROM turn WHERE kind = 'work' ORDER BY seq)",
-        );
-        ids.split(',')
-            .map(|id| self.browser.page(&format!("/turns/{id}")))
-            .collect()
-    }
-}
-
 #[tokio::test]
 async fn a_recorded_turn_shows_its_steps_and_opening_context() -> anyhow::Result<()> {
-    let recording = Recording::start("openai", "/v1/chat/completions").await?;
+    let recording = Recording::start("openai", "/v1/chat/completions", false).await?;
     let answer = |id: &str, message: Value| {
         json!({"id": id, "model": "served", "choices": [{"message": message}],
                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}})
@@ -213,7 +109,7 @@ async fn a_recorded_turn_shows_its_steps_and_opening_context() -> anyhow::Result
 #[tokio::test]
 async fn an_interrupted_turn_shows_the_recorded_steps() -> anyhow::Result<()> {
     use tokio::io::AsyncReadExt;
-    let recording = Recording::start("openai", "/v1/chat/completions").await?;
+    let recording = Recording::start("openai", "/v1/chat/completions", false).await?;
     let request = json!({"model": "m", "messages": [{"role": "user", "content": "the question"}]})
         .to_string();
     let wire = format!(
@@ -242,7 +138,7 @@ async fn an_interrupted_turn_shows_the_recorded_steps() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn provider_steps_and_opaque_thinking_are_explained() -> anyhow::Result<()> {
-    let recording = Recording::start("anthropic", "/v1/messages").await?;
+    let recording = Recording::start("anthropic", "/v1/messages", false).await?;
     // Decodes to a payload with the label `thinking` and three opaque bytes.
     let signature =
         "azure:EhEKCkIIdGhpbmtpbmcqAwECAw==.eyJlbmRwb2ludF9zbHVnIjoidmVuZG9yL21vZGVsIn0=";
@@ -451,7 +347,7 @@ fn pages_of_a_large_turn_stay_small_and_complete() {
     let browser = fixture.browse();
     let mut page = browser.page("/turns/t");
     assert_eq!(page.matches("class=\"context-step\"").count(), 50);
-    assert!(page.contains("Showing the first 50 of 5000 steps."));
+    assert!(page.contains("Showing the first 50 of 5000 steps. <a href=\"/steps/context\">"));
     let mut shown = Vec::new();
     loop {
         assert!(page.len() < 1_500_000, "{}", page.len());
@@ -553,6 +449,10 @@ fn long_content_is_cut_and_offered_in_full() {
         ("word", "END_OF_WORD"),
     ] {
         assert!(page.contains(&offer(id)), "{id}");
+        // Without JavaScript, the step page has the full content.
+        let link = format!("Full content is available. <a href=\"/steps/{id}\">Open step</a>");
+        assert!(page.contains(&link), "{id}");
+        assert!(browser.page(&format!("/steps/{id}")).contains(end), "{id}");
         let full = browser.page(&format!("/steps/{id}/content"));
         assert!(
             full.contains(end) && !full.contains("<html"),
@@ -614,11 +514,13 @@ fn content_above_32_mib_has_only_a_preview() {
         let card = card(&page, id);
         assert!(card.contains(&"x".repeat(2000)), "{id}");
         assert!(card.contains("longer than 32 MiB"), "{id}");
+        let link = format!("<a href=\"/steps/{id}\">Open step</a> to read it in parts.");
+        assert!(card.contains(&link), "{id}");
         assert!(!card.contains("Show full content"), "{id}");
         let (head, body) = browser.send("GET", &format!("/steps/{id}/content"), &browser.address);
         assert!(head.starts_with("http/1.1 500"), "{head}");
         assert!(
-            body.contains("the content is too long to display"),
+            body.contains("the content is too long to display or not text"),
             "{body}"
         );
     }
@@ -628,7 +530,7 @@ fn content_above_32_mib_has_only_a_preview() {
 
 #[tokio::test]
 async fn an_image_in_indented_json_is_shown() -> anyhow::Result<()> {
-    let recording = Recording::start("openai", "/v1/chat/completions").await?;
+    let recording = Recording::start("openai", "/v1/chat/completions", false).await?;
     let request = json!({"model": "m", "messages": [{"role": "user", "content": [
         {"type": "text", "text": "look"},
         {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{PNG}")}},
