@@ -38,7 +38,8 @@ fn recorded(root: &Path) -> Result<String> {
 
     let hash = Store::open(root)?.put("text", b"hello")?;
     Connection::open(root.join("store.db"))?.execute_batch(&format!(
-        "INSERT INTO turn(turn_id,session_id,seq,kind,status,started_ts_us)
+        "INSERT INTO session(session_id,started_ts_us,last_ts_us) VALUES ('s',1,1);
+         INSERT INTO turn(turn_id,session_id,seq,kind,status,started_ts_us)
          VALUES ('t','s',0,'work','completed',1);
          INSERT INTO step(step_id,turn_id,session_id,seq,kind,direction,provenance,content_hash,exchange_id)
          VALUES ('open','t','s',0,'UserContext','request','observed',NULL,'x'),
@@ -54,7 +55,7 @@ fn recorded(root: &Path) -> Result<String> {
 fn read_all(root: &Path, hash: &str) -> Vec<Output> {
     let step = format!("$Prose:answer:{hash}");
     let section = format!("$SystemPrompt:prompt:{hash}");
-    let commands: [&[&str]; 11] = [
+    let commands: [&[&str]; 14] = [
         &["exchange", "list"],
         &["exchange", "show", "--exchange-id", ID],
         &[
@@ -66,10 +67,13 @@ fn read_all(root: &Path, hash: &str) -> Vec<Output> {
             "request",
         ],
         &["store", "verify"],
+        &["session", "list"],
         &["step", "list"],
+        &["step", "search", "hello"],
         &["step", "content", &step],
         &["section", "content", &section],
         &["turn", "list"],
+        &["turn", "list", "--session-id", "s"],
         &["turn", "context", "--turn-id", "t"],
         &["turn", "sections", "--turn-id", "t"],
         &["turn", "steps", "--from-step", &step],
@@ -78,10 +82,14 @@ fn read_all(root: &Path, hash: &str) -> Vec<Output> {
 }
 
 #[test]
-fn every_reading_command_rejects_a_missing_table_or_index() -> Result<()> {
+fn every_reading_command_rejects_a_damaged_or_unsupported_schema() -> Result<()> {
     for (sql, error) in [
         ("DROP TABLE context_entry", "invalid store tables"),
         ("DROP INDEX turn_by_session", "invalid store indexes"),
+        (
+            "UPDATE meta SET value = 'unsupported' WHERE key = 'schema_version'",
+            "unsupported Threadline schema",
+        ),
     ] {
         let dir = tempdir()?;
         let root = dir.path();

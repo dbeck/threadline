@@ -16,6 +16,7 @@ pub struct TurnSummary {
 
 pub fn list_turns(
     root: impl AsRef<Path>,
+    session_id: Option<&str>,
     kind: Option<&str>,
     status: Option<&str>,
     limit: i64,
@@ -25,10 +26,11 @@ pub fn list_turns(
     let tx = db.transaction()?;
     let mut statement = tx.prepare(
         "SELECT turn_id, session_id, seq, kind, status FROM turn
-         WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR status = ?2)
-         ORDER BY started_ts_us DESC, turn_id ASC LIMIT ?3",
+         WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR kind = ?2)
+           AND (?3 IS NULL OR status = ?3)
+         ORDER BY started_ts_us DESC, turn_id ASC LIMIT ?4",
     )?;
-    let mut rows = statement.query(params![kind, status, limit])?;
+    let mut rows = statement.query(params![session_id, kind, status, limit])?;
     let mut turns = Vec::new();
     while let Some(row) = rows.next()? {
         turns.push(TurnSummary {

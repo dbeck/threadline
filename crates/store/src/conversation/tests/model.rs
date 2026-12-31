@@ -82,7 +82,7 @@ fn check_conversation(root: &Path) -> Result<()> {
     let report = crate::verify(root)?;
     assert!(report.problems.is_empty());
     let turn = "00000000-044c-702f-a1a9-5b801bd3dd06";
-    let turns = crate::list_turns(root, None, None, 10)?;
+    let turns = crate::list_turns(root, None, None, None, 10)?;
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].session_id, "00000000-044c-76a6-a952-5782e1efb6d9");
     let steps = crate::turn_steps_by_id(root, turn)?;

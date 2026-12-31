@@ -282,6 +282,29 @@ empty, prints the error on stderr, and exits with code 1. Usage errors exit
 with code 2. SQLite may create `store.db-wal` and `store.db-shm`
 when a reader opens a database configured for write-ahead logging.
 
+## Find a text
+
+Search the content of the recorded steps for a text. The search is
+case-sensitive.
+
+```sh
+target/debug/threadline --store ./conversation step search 'connection refused'
+target/debug/threadline --store ./conversation step search 'connection refused' --session-id 00000000-044c-7eb6-8c7b-d9f7f9ce2ea9 --limit 5
+```
+
+Each line gives the content reference, turn ID, direction (`request` or
+`response`), and an excerpt around the first match, separated by tabs. A dash
+means the step has no recorded turn. Control characters in the excerpt are
+escaped. Copy the reference into `step content` to read the whole content, or
+the turn ID into `turn steps` to read the rest of the turn.
+
+Matching steps appear in the same order as in `step list`. Use `--limit N` to
+request up to N matches instead of 20. A text without matches produces empty
+output. The search does not cover sections such as the system prompt.
+
+Each content is verified before it is searched. If a file is missing or damaged,
+the command prints the error, leaves stdout empty, and exits with code 1.
+
 ## Follow a step back to its turn
 
 Pass a reference from `step list` to `turn steps` to see the question, tool
@@ -300,6 +323,26 @@ steps last. To read a tool result, copy its third field into `step content`.
 target/debug/threadline --store ./conversation step content '$ToolResult:00000000-0000-7000-8000-000000000006:a12b7cb43c9d9134b5bb1b35e9096b66775d9e92e7611d1cc92b02edd6782a87'
 ```
 
+## List recorded sessions
+
+List the 20 most recently started sessions.
+
+```sh
+target/debug/threadline --store ./conversation session list
+```
+
+Each row gives the session ID, the start time, the time of the last request, and
+the number of turns, separated by tabs. Times are Unix microseconds. The
+response to the last request can end later. Sessions with the same start time
+appear in ascending session ID order. Use `--limit N` to request up to N
+sessions.
+
+Copy the session ID from the first field to list only the turns of that session.
+
+```sh
+target/debug/threadline --store ./conversation turn list --session-id 00000000-044c-7eb6-8c7b-d9f7f9ce2ea9
+```
+
 ## List recorded turns
 
 List the 20 most recently started turns across sessions. The second command
@@ -312,8 +355,9 @@ target/debug/threadline --store ./conversation turn list --kind work --status co
 
 Each row gives the full turn ID, owning session ID, sequence number within
 that session, turn kind, and lifecycle status, separated by tabs. Turns
-with the same start time appear in ascending turn ID order. Both filters match
-stored text exactly and apply before the limit. Use `--limit N` to request up
+with the same start time appear in ascending turn ID order. The filters
+`--session-id`, `--kind` and `--status` match stored text exactly and apply
+before the limit. Use `--limit N` to request up
 to N matches, where N is a positive integer.
 
 A store without turns or a filter with no matches produces empty output.

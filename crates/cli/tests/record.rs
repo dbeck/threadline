@@ -125,6 +125,19 @@ fn read_turn(root: &Path) -> Result<()> {
     assert_eq!(turns.lines().count(), 1);
     let fields: Vec<_> = turns.trim().split('\t').collect();
     assert_eq!(&fields[3..], ["work", "completed"]);
+    let sessions = read(&["session", "list"])?;
+    let session: Vec<_> = sessions.trim().split('\t').collect();
+    assert_eq!(session[0], fields[1]);
+    assert!(session[1].parse::<i64>()? < session[2].parse()?);
+    let all = read(&["turn", "list", "--session-id", session[0]])?;
+    assert_eq!(all.lines().count().to_string(), session[3]);
+    assert!(all.contains(&turns));
+    let found = read(&["step", "search", "read", "--session-id", session[0]])?;
+    let found: Vec<Vec<_>> = found.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(found.len(), 2);
+    assert_eq!(&found[0][1..], [fields[0], "response", "read\\n{}"]);
+    assert_eq!(&found[1][1..], [fields[0], "request", "read"]);
+    assert_eq!(read(&["step", "content", found[0][0]])?, "read\n{}");
     let rows = |name: &str| -> Result<Vec<Vec<String>>> {
         let text = read(&["turn", name, "--turn-id", fields[0]])?;
         Ok(text

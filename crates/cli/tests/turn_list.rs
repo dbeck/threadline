@@ -95,6 +95,34 @@ fn filters_before_limiting_across_sessions() {
 }
 
 #[test]
+fn the_session_filter_combines_with_the_other_filters() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let _store = Store::open(root).unwrap();
+    let db = Connection::open(root.join("store.db")).unwrap();
+    insert(&db, "a1", "a", 1, "work", "completed", 1);
+    insert(&db, "a2", "a", 2, "side", "completed", 2);
+    insert(&db, "a3", "a", 3, "work", "active", 3);
+    insert(&db, "b1", "b", 1, "work", "completed", 4);
+    let [a1, a2, a3] = [
+        "a1\ta\t1\twork\tcompleted\n",
+        "a2\ta\t2\tside\tcompleted\n",
+        "a3\ta\t3\twork\tactive\n",
+    ];
+    for (args, expected) in [
+        (&[][..], format!("{a3}{a2}{a1}")),
+        (&["--kind", "work"], format!("{a3}{a1}")),
+        (&["--status", "completed"], format!("{a2}{a1}")),
+        (&["--kind", "work", "--status", "completed"], a1.into()),
+        (&["--limit", "1"], a3.into()),
+    ] {
+        let args = [&["--session-id", "a"], args].concat();
+        assert_eq!(stdout(list(root, &args)), expected);
+    }
+    assert_eq!(stdout(list(root, &["--session-id", "A"])), "");
+}
+
+#[test]
 fn equal_start_times_break_ties_by_full_turn_id() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -130,7 +158,7 @@ fn validates_usage_before_opening_the_store() {
     for value in ["0", "-1", "9223372036854775808", "many"] {
         assert_error(list(&root, &["--limit", value]), 2, "error:");
     }
-    for name in ["--kind", "--status", "--limit"] {
+    for name in ["--session-id", "--kind", "--status", "--limit"] {
         assert_error(list(&root, &[name]), 2, name);
     }
     assert_error(list(&root, &[]), 1, "store.db");

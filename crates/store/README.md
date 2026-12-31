@@ -42,8 +42,12 @@ codec (`none`).
 
 Each row in the `step` table identifies a recorded occurrence and can reference
 its content by hash. Use `read_step_content(root, reference)` to read the
-verified bytes for one recorded step. The `turn` table records each turn’s owning
-session, sequence, kind, status, and timing. `list_turns` reads these rows across sessions.
+verified bytes for one recorded step, or `search_steps` to find steps whose
+content contains a text. The `session` table records when each session started
+and received its last request. `list_sessions` returns both with the number of
+turns. The `turn` table records each turn’s owning session, sequence, kind,
+status, and timing. `list_turns` reads these rows across sessions or for one
+session.
 The `context_entry` table links an opening context step to the occurrences it recalls.
 `turn_context_by_id` returns those entries in position order with their target references.
 

@@ -9,7 +9,9 @@ mod lock;
 pub mod raw;
 mod reference;
 mod schema;
+mod search;
 mod section;
+mod session;
 mod step;
 mod turn;
 mod verify;
@@ -22,7 +24,9 @@ pub use raw::{
     RawOutcome, list_raw_exchanges, raw_exchange_events, write_raw_exchange_content,
     write_raw_exchange_content_with,
 };
+pub use search::{StepMatch, search_steps};
 pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};
+pub use session::{SessionSummary, list_sessions};
 pub use step::{
     TurnStep, TurnSteps, list_step_references, read_step_content, turn_steps_by_id,
     turn_steps_from_step,

@@ -55,6 +55,8 @@ enum CaptureCommand {
     #[command(subcommand)]
     Store(StoreCommand),
     #[command(subcommand)]
+    Session(SessionCommand),
+    #[command(subcommand)]
     Step(StepCommand),
     #[command(subcommand)]
     Section(SectionCommand),
@@ -69,11 +71,32 @@ enum StoreCommand {
 }
 
 #[derive(Subcommand)]
+enum SessionCommand {
+    /// List recorded sessions, latest start first.
+    List {
+        /// Maximum number of sessions.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+    },
+}
+
+#[derive(Subcommand)]
 enum StepCommand {
     /// List references for the 20 most recent steps with content hashes.
     List,
     /// Write the verified bytes of a referenced step to stdout.
     Content { reference: String },
+    /// Find steps whose content contains the exact text, newest first.
+    Search {
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        text: String,
+        /// Search only the steps of this session.
+        #[arg(long, value_name = "ID")]
+        session_id: Option<String>,
+        /// Maximum number of matching steps.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -86,6 +109,9 @@ enum SectionCommand {
 enum TurnCommand {
     /// List recorded turns, newest first.
     List {
+        /// List only the turns of this session.
+        #[arg(long, value_name = "ID")]
+        session_id: Option<String>,
         /// Match the recorded turn kind.
         #[arg(long)]
         kind: Option<String>,
@@ -130,6 +156,21 @@ fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCo
                 return Ok(ExitCode::FAILURE);
             }
         }
+        CaptureCommand::Session(SessionCommand::List { limit }) => {
+            let sessions = threadline_store::list_sessions(store, limit)?;
+            let mut stdout = io::stdout().lock();
+            for session in sessions {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}\t{}",
+                    session.session_id,
+                    session.started_ts_us,
+                    session.last_request_ts_us,
+                    session.turns
+                )?;
+            }
+            stdout.flush()?;
+        }
         CaptureCommand::Step(StepCommand::List) => {
             let references = threadline_store::list_step_references(store)?;
             let mut stdout = io::stdout().lock();
@@ -142,17 +183,43 @@ fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCo
             let bytes = threadline_store::read_step_content(store, &reference)?;
             write_bytes(&bytes)?;
         }
+        CaptureCommand::Step(StepCommand::Search {
+            text,
+            session_id,
+            limit,
+        }) => {
+            let matches =
+                threadline_store::search_steps(store, &text, session_id.as_deref(), limit)?;
+            let mut stdout = io::stdout().lock();
+            for step in matches {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}\t{}",
+                    step.content_reference,
+                    step.turn_id.as_deref().unwrap_or("-"),
+                    step.direction,
+                    escape_controls(&step.excerpt)
+                )?;
+            }
+            stdout.flush()?;
+        }
         CaptureCommand::Section(SectionCommand::Content { reference }) => {
             let bytes = threadline_store::read_section_content(store, &reference)?;
             write_bytes(&bytes)?;
         }
         CaptureCommand::Turn(TurnCommand::List {
+            session_id,
             kind,
             status,
             limit,
         }) => {
-            let turns =
-                threadline_store::list_turns(store, kind.as_deref(), status.as_deref(), limit)?;
+            let turns = threadline_store::list_turns(
+                store,
+                session_id.as_deref(),
+                kind.as_deref(),
+                status.as_deref(),
+                limit,
+            )?;
             let mut stdout = io::stdout().lock();
             for turn in turns {
                 writeln!(
@@ -212,6 +279,18 @@ fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCo
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn escape_controls(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
 }
 
 fn write_bytes(bytes: &[u8]) -> io::Result<()> {
