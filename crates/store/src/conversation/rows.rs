@@ -3,7 +3,7 @@ use rusqlite::params;
 
 use super::input::{BlobReferences, SessionGroup};
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SessionRow {
     pub session_id: String,
     pub harness_id: Option<String>,

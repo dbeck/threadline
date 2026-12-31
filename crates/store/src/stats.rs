@@ -14,6 +14,9 @@ pub struct StoreStats {
     pub context_entries: i64,
     pub blobs: i64,
     pub blob_bytes: i64,
+    /// Transport events, which are recorded only with raw content.
+    pub events: i64,
+    pub last_event_ts_us: Option<i64>,
     pub counts: ConversationCounts,
     pub usage: UsageTotals,
 }
@@ -37,13 +40,18 @@ pub struct ConversationCounts {
 
 pub fn store_stats(root: impl AsRef<Path>) -> Result<StoreStats> {
     let mut db = schema::open_read_only(&root.as_ref().join("store.db"))?;
-    let tx = db.transaction()?;
-    let counts = read_counts(&tx, None)?;
-    let usage = read_usage(&tx, &Responses::All)?;
+    read_store_stats(&db.transaction()?)
+}
+
+pub(super) fn read_store_stats(tx: &Transaction<'_>) -> Result<StoreStats> {
+    let counts = read_counts(tx, None)?;
+    let usage = read_usage(tx, &Responses::All)?;
     let stats = tx.query_row(
         "SELECT (SELECT count(*) FROM session) AS sessions,
                 (SELECT count(*) FROM section) AS sections,
                 (SELECT count(*) FROM context_entry) AS context_entries,
+                (SELECT count(*) FROM event) AS events,
+                (SELECT max(ts_us) FROM event) AS last_event_ts_us,
                 count(*) AS blobs, coalesce(sum(bytes), 0) AS blob_bytes
          FROM blob",
         [],
@@ -54,6 +62,8 @@ pub fn store_stats(root: impl AsRef<Path>) -> Result<StoreStats> {
                 context_entries: row.get("context_entries")?,
                 blobs: row.get("blobs")?,
                 blob_bytes: row.get("blob_bytes")?,
+                events: row.get("events")?,
+                last_event_ts_us: row.get("last_event_ts_us")?,
                 counts,
                 usage,
             })

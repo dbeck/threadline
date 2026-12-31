@@ -20,6 +20,7 @@ use crate::{EventRecord, Store, blobs, ids, raw};
 pub use events::{ModelEvent, ModelEventKind};
 pub use input::*;
 use rows::ConversationUpdate;
+pub use rows::{SessionRow, TurnRow};
 use tracker::ConversationTracker;
 
 /// Holds the exclusive writer lock. After a failed write, drop the writer

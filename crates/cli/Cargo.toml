@@ -7,12 +7,16 @@ description = "Command-line tools for Threadline captures"
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
 clap = { version = "4", features = ["derive"] }
 http = "1"
+maud = "0.27"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 threadline-capture = { path = "../capture" }
 threadline-store = { path = "../store" }
 threadline-transport = { path = "../transport" }
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["net", "rt", "macros", "signal", "sync"] }
 uuid = "1"
 

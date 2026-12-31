@@ -195,6 +195,27 @@ one `interrupted` issue. If the response outcome was already committed, it
 stands even if the HTTP connection had yet to close. Recovery leaves raw
 chunks as recorded and never reparses them.
 
+## Browse recorded conversations
+
+Show the recorded sessions as web pages on the local machine.
+
+```sh
+target/debug/threadline --store ./conversation browse
+```
+
+Open the address printed on stderr, `http://127.0.0.1:8788` by default. `--addr`
+selects another one. The pages have no login, so only loopback addresses are
+accepted. The browser never changes the store and can run while a proxy records
+into it. Ctrl-C stops it.
+
+The overview counts the recorded data, tokens and models. A session page lists
+the turns, each titled by the message that opened it, with filters for kind and
+status. Turns of Claude Code subagents appear in the page of their main session,
+and each subagent also has a page of its own.
+
+A dash marks a token count that no response reported. The share of cached input
+is also a dash if a response reported only one of prompt and cached tokens.
+
 ## Inspect raw exchanges
 
 These commands need a recording made with `--raw`. Exchanges recorded without
@@ -419,7 +440,7 @@ tokens of the turn. A dash marks a missing value.
 
 Content is cut to one line of 120 characters, and a tool call shows the size of
 a `content` argument instead of its text. `--full` prints the whole text and the
-complete arguments. When a message or tool result combines text with images,
+complete arguments. When a message or tool result contains images,
 audio or files, both forms show each attachment as its type in brackets. Control
 characters are escaped, except line breaks and tabs with `--full`. Use `step content` to read
 the exact bytes.

@@ -116,26 +116,31 @@ fn shown(text: Option<&str>, full: bool) -> String {
 
 /// Show attachments by type in content stored as a JSON array of message parts.
 /// Return `None` for any other content, which must be shown as stored.
-fn shorten_attachments(content: &str) -> Option<String> {
+pub fn shorten_attachments(content: &str) -> Option<String> {
     let Value::Array(parts) = serde_json::from_str(content).ok()? else {
         return None;
     };
-    let mut has_text = false;
     let mut lines = Vec::with_capacity(parts.len());
     for part in &parts {
         let part = part.as_object()?;
-        match part.get("type")?.as_str()? {
-            "text" if part.len() == 2 => {
-                has_text = true;
+        let kind = part.get("type")?.as_str()?;
+        let data = match kind {
+            "text" => {
+                let known = |name: &String| ["type", "text", "cache_control"].contains(&&**name);
+                if !part.keys().all(known) {
+                    return None;
+                }
                 lines.push(part.get("text")?.as_str()?.to_owned());
+                continue;
             }
-            kind @ ("image" | "image_url" | "input_audio" | "file" | "document") => {
-                lines.push(format!("[{kind}]"));
-            }
+            "image" | "document" => "source",
+            "image_url" | "input_audio" | "file" => kind,
             _ => return None,
-        }
+        };
+        part.get(data)?;
+        lines.push(format!("[{kind}]"));
     }
-    has_text.then(|| lines.join("\n"))
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The size of written content instead of the content itself, so that the
@@ -191,6 +196,22 @@ mod tests {
             shorten_attachments(parts).as_deref(),
             Some("look\n[image_url]\nhere")
         );
+        for (parts, shown) in [
+            (
+                r#"[{"type":"image_url","image_url":{"url":"data:"}}]"#,
+                "[image_url]",
+            ),
+            (
+                r#"[{"type":"image","source":{"data":"AA=="}},{"type":"document","source":{}}]"#,
+                "[image]\n[document]",
+            ),
+            (
+                r#"[{"type":"text","text":"look","cache_control":{"type":"ephemeral"}},{"type":"file","file":{}}]"#,
+                "look\n[file]",
+            ),
+        ] {
+            assert_eq!(shorten_attachments(parts).as_deref(), Some(shown));
+        }
         for text in [
             r#"[{"type":"text","text":"ok"},{"type":"result","value":42}]"#,
             r#"[{"type":"text","text":"ok","source":"a.txt"},{"type":"image"}]"#,

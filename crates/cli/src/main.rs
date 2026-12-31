@@ -1,10 +1,12 @@
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use threadline_capture::InlineThinking;
 
+mod browser;
 mod exchange;
 mod proxy;
 mod stats;
@@ -51,6 +53,12 @@ enum Command {
 
 #[derive(Subcommand)]
 enum CaptureCommand {
+    /// Serve local web pages that show the recorded conversations.
+    Browse {
+        /// Loopback address of the pages.
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8788", value_parser = browser::ui_addr)]
+        addr: SocketAddr,
+    },
     /// Inspect recorded HTTP exchanges.
     #[command(subcommand)]
     Exchange(exchange::ExchangeCommand),
@@ -165,6 +173,7 @@ enum TurnCommand {
 
 fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCode> {
     match command {
+        CaptureCommand::Browse { addr } => browser::serve(&store, addr)?,
         CaptureCommand::Exchange(command) => exchange::run(&store, command)?,
         CaptureCommand::Store(StoreCommand::Verify) => {
             let report = threadline_store::verify(store)?;

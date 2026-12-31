@@ -1,6 +1,7 @@
 //! Store bytes in a Threadline capture and retrieve them by SHA-256.
 
 mod blobs;
+pub mod browser;
 pub mod canonical;
 mod context;
 pub mod conversation;
@@ -26,6 +27,7 @@ pub use raw::{
     RawOutcome, list_raw_exchanges, raw_exchange_events, write_raw_exchange_content,
     write_raw_exchange_content_with,
 };
+pub use schema::VERSION as SCHEMA_VERSION;
 pub use search::{StepMatch, search_steps};
 pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};
 pub use session::{SessionSummary, list_sessions};

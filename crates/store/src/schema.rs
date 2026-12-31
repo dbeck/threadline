@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 
 use crate::conversation::checkpoint;
 
-const VERSION: &str = "11";
+pub const VERSION: &str = "11";
 
 pub(crate) fn reader(path: &Path) -> Result<Connection> {
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)

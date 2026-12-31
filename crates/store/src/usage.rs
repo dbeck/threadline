@@ -16,6 +16,9 @@ pub struct UsageTotals {
     pub reasoning_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
+    /// Responses that reported only one of prompt and cached tokens, so the
+    /// cached share of these totals is unknown.
+    pub responses_without_cached_share: i64,
     /// The most used model comes first.
     pub models: Vec<ModelResponseCount>,
 }
@@ -29,6 +32,8 @@ pub struct ModelResponseCount {
 pub(super) enum Responses<'a> {
     All,
     Session(&'a str),
+    /// A JSON array of session IDs, read through their turns, which are indexed.
+    Sessions(String),
     Turn(&'a str),
     Exchange(&'a str),
     /// Ended at or after the first time and before the second.
@@ -66,6 +71,12 @@ pub(super) fn read_usage(tx: &Transaction<'_>, responses: &Responses<'_>) -> Res
     let (filter, params): (_, &[&dyn ToSql]) = match responses {
         Responses::All => ("GROUP BY exchange_id", &[]),
         Responses::Session(id) => ("AND session_id = ?1 GROUP BY exchange_id", &[id]),
+        Responses::Sessions(ids) => (
+            "AND turn_id IN (SELECT turn_id FROM turn
+                             WHERE session_id IN (SELECT value FROM json_each(?1)))
+             GROUP BY exchange_id",
+            &[ids],
+        ),
         Responses::Turn(id) => ("AND turn_id = ?1 GROUP BY exchange_id", &[id]),
         Responses::Exchange(id) => ("AND exchange_id = ?1 GROUP BY exchange_id", &[id]),
         Responses::Ended(from, to) => (
@@ -79,6 +90,8 @@ pub(super) fn read_usage(tx: &Transaction<'_>, responses: &Responses<'_>) -> Res
              SELECT count(*) AS responses,
                     count(*) FILTER (WHERE coalesce(prompt, completion, total, reasoning,
                                                     cached, cache_write) IS NULL) AS without_usage,
+                    count(*) FILTER (WHERE (prompt IS NULL) <> (cached IS NULL))
+                        AS without_cached_share,
                     sum(prompt) AS prompt, sum(completion) AS completion,
                     sum(coalesce(total, prompt + completion)) AS total,
                     sum(reasoning) AS reasoning, sum(cached) AS cached,
@@ -96,6 +109,7 @@ pub(super) fn read_usage(tx: &Transaction<'_>, responses: &Responses<'_>) -> Res
                 reasoning_tokens: row.get("reasoning")?,
                 cached_tokens: row.get("cached")?,
                 cache_write_tokens: row.get("cache_write")?,
+                responses_without_cached_share: row.get("without_cached_share")?,
                 models: Vec::new(),
             })
         },
