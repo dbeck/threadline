@@ -213,6 +213,16 @@ the turns, each titled by the message that opened it, with filters for kind and
 status. Turns of Claude Code subagents appear in the page of their main session,
 and each subagent also has a page of its own.
 
+A turn page shows the steps in order, with filters for kind and direction. Tool
+results appear under their calls, and the opening context lists the steps recalled
+from earlier turns. Messages are rendered as Markdown with their embedded images.
+Nothing is loaded from other addresses. Long content is cut, and **Show full
+content** loads the rest, which needs JavaScript. Content over 32 MiB has only the
+preview.
+
+Some thinking arrives only as a signature without text. The page then shows the
+size and label of the signature and explains how to ask for readable summaries.
+
 A dash marks a token count that no response reported. The share of cached input
 is also a dash if a response reported only one of prompt and cached tokens.
 

@@ -52,4 +52,39 @@
       }
     });
   });
+
+  document.addEventListener("toggle", async (event) => {
+    const details = event.target.closest("details.full-content");
+    if (!details) return;
+    const previews = details.parentElement.querySelectorAll(":scope > .step-preview");
+    const showPreview = () => previews.forEach((preview) => { preview.hidden = false; });
+    const hidePreview = () => previews.forEach((preview) => { preview.hidden = true; });
+    if (!details.open) {
+      showPreview();
+      return;
+    }
+    hidePreview();
+    if (details.dataset.loaded) return;
+    const target = details.querySelector("[data-full-target]");
+    if (!target) return;
+    target.textContent = "";
+    details.dataset.loaded = "loading";
+    details.setAttribute("aria-busy", "true");
+    try {
+      const response = await fetch(details.dataset.fullUrl, {
+        headers: { "X-Requested-With": "fetch" }
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      target.innerHTML = await response.text();
+      details.dataset.loaded = "true";
+    } catch (_) {
+      const message = "The full content could not be loaded. Close and open it to try again.";
+      target.textContent = message;
+      announce(message);
+      delete details.dataset.loaded;
+      showPreview();
+    } finally {
+      details.removeAttribute("aria-busy");
+    }
+  }, true);
 })();

@@ -97,7 +97,7 @@ select {
   color: var(--text);
 }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
-code {
+code, pre {
   font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
   font-size: 0.9em;
 }
@@ -186,8 +186,8 @@ footer {
 .metrics dd { font-size: 1.25rem; }
 .metrics.small dd { font-size: 1rem; }
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.55rem; }
-.rows { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.65rem; }
-.row-card {
+.rows, .steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.65rem; }
+.row-card, .step {
   min-width: 0;
   overflow-wrap: anywhere;
   background: var(--surface);
@@ -200,6 +200,11 @@ footer {
 .usage-summary { margin-top: 0.3rem; }
 .row-title + .badges { margin-left: 0.5rem; }
 .model-badge { overflow-wrap: anywhere; }
+.provider-step { margin: 0.5rem 0; }
+.full-content { margin-top: 0.45rem; }
+.full-content > summary::before { content: "▸"; }
+.full-content[open] > summary::before { content: "▾"; }
+.full-content > summary { color: var(--accent); font-weight: 650; }
 .session-opening span {
   display: block;
   color: var(--muted);
@@ -208,6 +213,68 @@ footer {
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+.step { border-left: 4px solid var(--line); }
+.step.kind-prose { border-left-color: #268155; }
+.step.kind-thinking, .step.kind-inlinethinking { border-left-color: #8559a5; }
+/* Thinking reads open, in the secondary text colour, so it stays apart from
+   the assistant's prose at a glance. */
+.step.kind-thinking .markdown, .step.kind-inlinethinking .markdown { color: var(--muted); }
+/* Opaque thinking is reasoning too, drawn dashed because its text never
+   arrived. */
+.step.kind-opaquethinking { border-left: 4px dashed #8559a5; }
+.opaque-note { color: var(--muted); margin: 0.4rem 0; }
+.opaque-summary { color: var(--muted); }
+/* The 'Why?' explanation is a focusable button with its description
+   alongside it, revealed on hover and focus without any script. The
+   wrapper is a block so the panel starts at the card's left edge and can
+   never be wider than the card. */
+.why { position: relative; display: block; }
+.why-control {
+  min-height: 44px;
+  padding: 0 0.25rem;
+  border: 0;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: var(--accent);
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+.why-tip {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: calc(100% - 0.4rem);
+  z-index: 5;
+  width: max-content;
+  max-width: min(34rem, 100%);
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.92rem;
+  text-align: left;
+}
+.why-control:hover + .why-tip,
+.why-control:focus + .why-tip,
+.why-tip:hover { display: block; }
+.why-line { display: block; }
+.why-line + .why-line { margin-top: 0.5rem; }
+.step.kind-toolresult { border-left-color: #b17a16; }
+.step.kind-toolcall { border-left-color: #316db1; }
+.tool-name { margin: 0.7rem 0 0.35rem; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 1rem; color: var(--accent); }
+.tool-result { margin-top: 0.75rem; padding-top: 0.65rem; border-top: 1px dashed var(--line); }
+.step.kind-usercontext { border-left-color: #677583; }
+.opening-context { margin-top: 0.75rem; }
+.opening-context > summary::before { content: "▸"; }
+.opening-context[open] > summary::before { content: "▾"; }
+.context-steps { list-style: none; padding: 0; margin: 0.75rem 0 0; display: grid; gap: 0.65rem; }
+.context-step { min-width: 0; background: var(--surface-alt); border: 1px solid var(--line); border-radius: 0.4rem; padding: 0.7rem; }
+.context-more { margin-bottom: 0; }
+.step-head { display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; justify-content: space-between; }
+.step-head > :first-child { margin-right: auto; }
 .badges { display: inline-flex; gap: 0.35rem; flex-wrap: wrap; }
 .related-sessions { margin-top: 0.35rem; overflow-wrap: anywhere; }
 .badges a.badge { text-decoration: none; }
@@ -226,6 +293,64 @@ footer {
 .kind-badge.kind-history { background: var(--history-bg); color: var(--history-text); border-color: var(--history-text); }
 .kind-badge.kind-compaction { background: var(--compaction-bg); color: var(--compaction-text); border-color: var(--compaction-text); }
 .kind-badge[title], .model-badge[title] { cursor: help; }
+.seq { color: var(--muted); font-variant-numeric: tabular-nums; }
+.text {
+  max-width: 100%;
+  max-height: 42rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  padding: 0.75rem;
+  tab-size: 2;
+}
+.markdown { overflow-wrap: anywhere; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown h3, .markdown h4, .markdown h5, .markdown h6 { line-height: 1.25; margin: 1.1em 0 0.45em; }
+.markdown h3 { font-size: 1.12rem; }
+.markdown h4, .markdown h5, .markdown h6 { font-size: 1rem; }
+.markdown p, .markdown li { margin: 0.5em 0; }
+.markdown ul, .markdown ol { padding-left: 1.5rem; }
+.markdown blockquote {
+  margin: 0.7em 0;
+  padding: 0.1em 0.8em;
+  border-left: 4px solid var(--line);
+  color: var(--muted);
+}
+.markdown code { background: var(--surface-alt); border-radius: 0.2rem; padding: 0.08em 0.25em; }
+.markdown pre {
+  max-width: 100%;
+  overflow: auto;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  padding: 0.75rem;
+}
+.markdown pre code { padding: 0; background: transparent; }
+.markdown table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; }
+.markdown th, .markdown td { border: 1px solid var(--line); padding: 0.35rem 0.55rem; text-align: left; }
+.markdown th { background: var(--surface-alt); }
+.markdown hr { border: 0; border-top: 1px solid var(--line); }
+.embedded-image {
+  display: block;
+  max-width: 100%;
+  max-height: 80vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  margin: 0.75rem 0;
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  background: var(--surface);
+}
+details > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--accent); font-weight: 650; }
+.compaction-files { margin-top: 0.8rem; border-top: 1px solid var(--line); }
+.compaction-files ul { max-height: 24rem; overflow: auto; padding-left: 1.4rem; }
+.compaction-files li { margin: 0.3rem 0; overflow-wrap: anywhere; }
 .identity {
   display: grid;
   grid-template-columns: minmax(7rem, auto) minmax(0, 1fr) auto;
@@ -263,6 +388,8 @@ footer {
   .identity-label { grid-column: 1 / -1; }
   .identity code { min-width: 0; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .step-head { align-items: flex-start; }
+  .why-tip { position: static; width: auto; max-width: none; margin-top: 0.35rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {

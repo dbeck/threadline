@@ -6,11 +6,14 @@ rust-version = "1.89"
 description = "Command-line tools for Threadline captures"
 
 [dependencies]
+ammonia = "4"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 http = "1"
 maud = "0.27"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 threadline-capture = { path = "../capture" }

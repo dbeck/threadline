@@ -1,3 +1,7 @@
+mod turn;
+
+pub use turn::{full_step_content, turn};
+
 use std::path::Path;
 
 use anyhow::Result;
@@ -11,7 +15,8 @@ use time::format_description::well_known::Rfc3339;
 use crate::turn::shorten_attachments;
 
 const PAGE: usize = 50;
-const MAX_TITLE_SOURCE: i64 = 32 * 1024 * 1024;
+/// Longer content is not read into a page.
+pub const MAX_DISPLAYED: i64 = 32 * 1024 * 1024;
 
 fn layout(root: &Path, title: &str, content: Markup) -> Markup {
     html! {
@@ -277,7 +282,7 @@ fn turn_row(
     let turn = &summary.turn;
     html! {
         li class="row-card" {
-            span class="row-title" {
+            a class="row-title" href={ "/turns/" (turn.turn_id) } {
                 @if let Some(message) = message_title(store, summary.opening_message.as_deref()) {
                     (message)
                 } @else {
@@ -321,7 +326,7 @@ fn role(session: &SessionRow) -> &str {
 
 /// A row shows no message if its content is damaged, missing or too long.
 fn message_title(store: &BrowserStore<'_>, hash: Option<&str>) -> Option<String> {
-    let text = store.text_content(hash?, MAX_TITLE_SOURCE).ok()?;
+    let text = store.text_content(hash?, MAX_DISPLAYED).ok()??;
     Some(summarize(&shorten_attachments(&text).unwrap_or(text), 240))
 }
 

@@ -1,5 +1,6 @@
 //! Local, read-only web pages for a capture store.
 
+mod content;
 mod view;
 
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -84,6 +85,9 @@ fn router(root: PathBuf, address: SocketAddr) -> Router {
         .route("/", get(overview))
         .route("/sessions", get(sessions))
         .route("/sessions/{id}", get(session))
+        .route("/turns/{id}", get(turn))
+        .route("/steps/{id}/content", get(step_content))
+        .route("/steps/{id}/images/{index}", get(image))
         .route("/assets/browser.css", get(css))
         .route("/assets/browser.js", get(js))
         .fallback(not_found)
@@ -132,6 +136,70 @@ async fn session(
         )
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct TurnQuery {
+    after: Option<i64>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    direction: String,
+    #[serde(default = "default_page_size")]
+    size: usize,
+}
+
+fn default_page_size() -> usize {
+    50
+}
+
+async fn turn(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<TurnQuery>,
+) -> Response {
+    let size = query.size.clamp(25, 100);
+    run(state, move |store| {
+        view::turn(store, &id, query.after, &query.kind, &query.direction, size)
+    })
+    .await
+}
+
+async fn step_content(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> Response {
+    run(state, move |store| view::full_step_content(store, &id)).await
+}
+
+async fn image(
+    State(state): State<AppState>,
+    UrlPath((id, index)): UrlPath<(String, usize)>,
+) -> Response {
+    let root = state.root.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        read_page(&root, |store| {
+            let step = store.step(&id)?;
+            ensure!(content::can_hold_images(&step.kind), "image not found");
+            let hash = step.content_hash.context("the step has no content")?;
+            let text = store.text_content(&hash, view::MAX_DISPLAYED)?;
+            content::image(&text.context("the content is too long to display")?, index)
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok((mime, bytes))) => ([(CONTENT_TYPE, mime)], bytes).into_response(),
+        Ok(Err(error)) => {
+            let message = format!("{error:#}");
+            error_page(
+                StatusCode::NOT_FOUND,
+                &state.root,
+                "Browser error",
+                &message,
+            )
+        }
+        Err(error) => {
+            let status = StatusCode::INTERNAL_SERVER_ERROR;
+            error_page(status, &state.root, "Browser error", &error.to_string())
+        }
+    }
 }
 
 async fn css() -> Response {

@@ -6,6 +6,7 @@ mod fields;
 mod message;
 mod openai;
 mod response;
+pub mod signature;
 mod sse;
 mod text;
 
