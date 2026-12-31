@@ -8,6 +8,7 @@ use threadline_capture::InlineThinking;
 mod exchange;
 mod proxy;
 mod stats;
+mod turn;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -134,6 +135,14 @@ enum TurnCommand {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..))]
         limit: i64,
     },
+    /// Show the steps of a turn with their content, responses and tokens.
+    Show {
+        #[arg(long, value_name = "ID")]
+        turn_id: String,
+        /// Print the content in full instead of one shortened line for each step.
+        #[arg(long)]
+        full: bool,
+    },
     /// List the earlier steps recalled when a turn opened.
     Context {
         #[arg(long, value_name = "ID")]
@@ -247,6 +256,9 @@ fn run_capture(store: PathBuf, command: CaptureCommand) -> anyhow::Result<ExitCo
                 )?;
             }
             stdout.flush()?;
+        }
+        CaptureCommand::Turn(TurnCommand::Show { turn_id, full }) => {
+            turn::show(&store, &turn_id, full)?;
         }
         CaptureCommand::Turn(TurnCommand::Context { turn_id }) => {
             let context = threadline_store::turn_context_by_id(store, &turn_id)?;

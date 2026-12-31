@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use rusqlite::params;
 
 use crate::reference::ReferenceTarget::Step;
-use crate::step::validate_id;
+use crate::step::{validate_direction, validate_id};
 use crate::{read_blob, schema};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,10 +58,7 @@ pub fn search_steps(
             validate_id(turn_id, "turn ID")?;
         }
         let direction: String = row.get("direction")?;
-        ensure!(
-            matches!(direction.as_str(), "request" | "response"),
-            "invalid direction {direction:?} for step {step_id}"
-        );
+        validate_direction(&direction, &step_id)?;
         matches.push(StepMatch {
             content_reference: Step.format_reference(&kind, &step_id, &hash)?,
             turn_id,

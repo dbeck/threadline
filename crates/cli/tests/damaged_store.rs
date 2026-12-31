@@ -55,7 +55,7 @@ fn recorded(root: &Path) -> Result<String> {
 fn read_all(root: &Path, hash: &str) -> Vec<Output> {
     let step = format!("$Prose:answer:{hash}");
     let section = format!("$SystemPrompt:prompt:{hash}");
-    let commands: [&[&str]; 17] = [
+    let commands: [&[&str]; 18] = [
         &["exchange", "list"],
         &["exchange", "show", "--exchange-id", ID],
         &[
@@ -77,6 +77,7 @@ fn read_all(root: &Path, hash: &str) -> Vec<Output> {
         &["section", "content", &section],
         &["turn", "list"],
         &["turn", "list", "--session-id", "s"],
+        &["turn", "show", "--turn-id", "t"],
         &["turn", "context", "--turn-id", "t"],
         &["turn", "sections", "--turn-id", "t"],
         &["turn", "steps", "--from-step", &step],

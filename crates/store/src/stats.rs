@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use crate::schema;
 use crate::step::validate_id;
-use crate::usage::{UsageTotals, read_usage};
+use crate::usage::{Responses, UsageTotals, read_usage};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoreStats {
@@ -39,7 +39,7 @@ pub fn store_stats(root: impl AsRef<Path>) -> Result<StoreStats> {
     let mut db = schema::open_read_only(&root.as_ref().join("store.db"))?;
     let tx = db.transaction()?;
     let counts = read_counts(&tx, None)?;
-    let usage = read_usage(&tx, None, None)?;
+    let usage = read_usage(&tx, &Responses::All)?;
     let stats = tx.query_row(
         "SELECT (SELECT count(*) FROM session) AS sessions,
                 (SELECT count(*) FROM section) AS sections,
@@ -75,7 +75,7 @@ pub fn session_stats(root: impl AsRef<Path>, session_id: &str) -> Result<Session
     .with_context(|| format!("no recorded session matches {session_id}"))?;
     Ok(SessionStats {
         counts: read_counts(&tx, Some(session_id))?,
-        usage: read_usage(&tx, Some(session_id), None)?,
+        usage: read_usage(&tx, &Responses::Session(session_id))?,
     })
 }
 

@@ -68,6 +68,14 @@ pub(super) fn validate_id(id: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_direction(direction: &str, step_id: &str) -> Result<()> {
+    ensure!(
+        matches!(direction, "request" | "response"),
+        "invalid direction {direction:?} for step {step_id}"
+    );
+    Ok(())
+}
+
 pub fn turn_steps_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<TurnSteps> {
     validate_id(turn_id, "turn ID")?;
     let mut db = schema::open_read_only(&root.as_ref().join("store.db"))?;

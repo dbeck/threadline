@@ -400,6 +400,34 @@ target/debug/threadline --store ./conversation step content '$Prose:00000000-088
 A recorded turn with zero steps succeeds with empty output. An unknown turn ID
 produces an error and exits with code 1.
 
+## Read a whole turn
+
+Show the question, tool activity and answers of one turn together. Copy the turn
+ID from `turn list` or `step search`.
+
+```sh
+target/debug/threadline --store ./conversation turn show --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06
+target/debug/threadline --store ./conversation turn show --turn-id 00000000-0834-702f-a1a9-5b801bd3dd06 --full
+```
+
+The output starts with the turn's kind, status, times in Unix microseconds, and
+the number of earlier steps recalled at its start. The steps follow in order,
+grouped by the request or response they belong to. Each request gives the model
+asked for, the retry count and the user agent. Each response gives its ID, the
+model that answered, the finish reason and its tokens. The last line adds up the
+tokens of the turn. A dash marks a missing value.
+
+Content is cut to one line of 120 characters, and a tool call shows the size of
+a `content` argument instead of its text. `--full` prints the whole text and the
+complete arguments. When a message or tool result combines text with images,
+audio or files, both forms show each attachment as its type in brackets. Control
+characters are escaped, except line breaks and tabs with `--full`. Use `step content` to read
+the exact bytes.
+
+A repeated request can add a response without adding a request. If any content is
+missing or damaged, the command prints the error, leaves stdout empty, and exits
+with code 1.
+
 ## Inspect a turn's opening context
 
 A turn can open with a question, tool call, or tool result recalled from an

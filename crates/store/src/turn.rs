@@ -1,3 +1,5 @@
+pub(crate) mod details;
+
 use std::path::Path;
 
 use anyhow::{Result, ensure};
@@ -33,15 +35,19 @@ pub fn list_turns(
     let mut rows = statement.query(params![session_id, kind, status, limit])?;
     let mut turns = Vec::new();
     while let Some(row) = rows.next()? {
-        turns.push(TurnSummary {
-            turn_id: text_field(row, "turn_id")?,
-            session_id: text_field(row, "session_id")?,
-            seq: row.get("seq")?,
-            kind: text_field(row, "kind")?,
-            status: text_field(row, "status")?,
-        });
+        turns.push(turn_summary(row)?);
     }
     Ok(turns)
+}
+
+fn turn_summary(row: &Row<'_>) -> Result<TurnSummary> {
+    Ok(TurnSummary {
+        turn_id: text_field(row, "turn_id")?,
+        session_id: text_field(row, "session_id")?,
+        seq: row.get("seq")?,
+        kind: text_field(row, "kind")?,
+        status: text_field(row, "status")?,
+    })
 }
 
 fn text_field(row: &Row<'_>, name: &str) -> Result<String> {

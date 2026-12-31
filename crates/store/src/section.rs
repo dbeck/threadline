@@ -33,7 +33,22 @@ pub fn turn_sections_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<Turn
     let tx = db.transaction()?;
     let turn_id = recorded_turn_id(&tx, turn_id)?;
     let context_step_id = opening_context_id(&tx, &turn_id)?;
-    let sections = opening_sections(&tx, &context_step_id)?;
+    let sections = step_sections(&tx, &context_step_id)?
+        .into_iter()
+        .map(|section| {
+            let content_reference = section
+                .content_hash
+                .as_deref()
+                .map(|hash| Section.format_reference(&section.kind, &section.section_id, hash))
+                .transpose()?;
+            Ok(TurnSection {
+                section_id: section.section_id,
+                position: section.position,
+                kind: section.kind,
+                content_reference,
+            })
+        })
+        .collect::<Result<_>>()?;
     Ok(TurnSections {
         turn_id,
         context_step_id,
@@ -41,9 +56,17 @@ pub fn turn_sections_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<Turn
     })
 }
 
-fn opening_sections(tx: &Transaction<'_>, owner: &str) -> Result<Vec<TurnSection>> {
+pub(super) struct StoredSection {
+    pub section_id: String,
+    pub position: i64,
+    pub kind: String,
+    pub content_hash: Option<String>,
+    pub bytes: Option<i64>,
+}
+
+pub(super) fn step_sections(tx: &Transaction<'_>, owner: &str) -> Result<Vec<StoredSection>> {
     let mut statement = tx.prepare(
-        "SELECT section_id, position, kind, content_hash FROM section
+        "SELECT section_id, position, kind, content_hash, bytes FROM section
          WHERE step_id = ?1 ORDER BY position, section_id",
     )?;
     let mut rows = statement.query([owner])?;
@@ -51,17 +74,13 @@ fn opening_sections(tx: &Transaction<'_>, owner: &str) -> Result<Vec<TurnSection
     while let Some(row) = rows.next()? {
         let section_id: String = row.get("section_id")?;
         let kind: String = row.get("kind")?;
-        let hash: Option<String> = row.get("content_hash")?;
         Section.validate_fields(&kind, &section_id)?;
-        let content_reference = hash
-            .as_deref()
-            .map(|hash| Section.format_reference(&kind, &section_id, hash))
-            .transpose()?;
-        sections.push(TurnSection {
+        sections.push(StoredSection {
             section_id,
             position: row.get("position")?,
             kind,
-            content_reference,
+            content_hash: row.get("content_hash")?,
+            bytes: row.get("bytes")?,
         });
     }
     Ok(sections)
@@ -90,7 +109,7 @@ mod tests {
             [],
         )?;
         let owner = opening_context_id(&tx, &id)?;
-        assert!(opening_sections(&tx, &owner)?.is_empty());
+        assert!(step_sections(&tx, &owner)?.is_empty());
         assert_eq!(
             turn_sections_by_id(dir.path(), &id)?.sections[0].section_id,
             "new"

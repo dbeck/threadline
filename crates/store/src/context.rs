@@ -39,22 +39,30 @@ pub fn turn_context_by_id(root: impl AsRef<Path>, turn_id: &str) -> Result<TurnC
 }
 
 pub(super) fn opening_context_id(tx: &Transaction<'_>, turn_id: &str) -> Result<String> {
+    find_opening_context(tx, turn_id)?
+        .with_context(|| format!("turn {turn_id} has no opening context"))
+}
+
+pub(super) fn find_opening_context(tx: &Transaction<'_>, turn_id: &str) -> Result<Option<String>> {
     let mut statement =
         tx.prepare("SELECT step_id FROM step WHERE turn_id = ?1 AND kind = 'UserContext' LIMIT 2")?;
     let mut rows = statement.query([turn_id])?;
-    let id: String = rows
-        .next()?
-        .with_context(|| format!("turn {turn_id} has no opening context"))?
-        .get(0)?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let id: String = row.get(0)?;
     ensure!(
         rows.next()?.is_none(),
         "turn {turn_id} has multiple opening context steps"
     );
     Step.validate_fields("UserContext", &id)?;
-    Ok(id)
+    Ok(Some(id))
 }
 
-fn context_entries(tx: &Transaction<'_>, context_step_id: &str) -> Result<Vec<ContextEntry>> {
+pub(super) fn context_entries(
+    tx: &Transaction<'_>,
+    context_step_id: &str,
+) -> Result<Vec<ContextEntry>> {
     let mut statement = tx.prepare(
         "SELECT e.context_entry_id, e.position, e.kind, e.target_id, e.content_hash,
                 e.provenance, t.kind AS target_kind, t.content_hash AS target_hash

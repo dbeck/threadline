@@ -176,6 +176,23 @@ fn read_turn(root: &Path) -> Result<()> {
         assert!(stats.lines().any(|found| found == line), "{line}: {stats}");
     }
     assert!(read(&["store", "stats"])?.ends_with(&stats));
+    let shown = read(&["turn", "show", "--turn-id", fields[0]])?;
+    let parts: Vec<_> = shown.split("\n\n").collect();
+    assert_eq!(
+        &parts[1..],
+        [
+            "request  model -  retry count -  user agent -\n  0 UserContext  -\n    \
+             SystemPrompt  guide\n  1 UserMessage  read",
+            "response -  model local  finish reason tool_calls\n\
+             tokens  prompt -  completion -  total 9  reasoning -  cached -  cache write -\n  \
+             2 Prose  checking\n  3 ToolCall  read()",
+            "request  model -  retry count -  user agent -\n  4 ToolResult  ok",
+            "response -  model -  finish reason stop\n\
+             tokens  prompt -  completion -  total -  reasoning -  cached -  cache write -\n  \
+             5 Prose  done",
+            "turn tokens  prompt -  completion -  total 9  reasoning -  cached -  cache write -\n",
+        ]
+    );
     let context = rows("context")?;
     assert_eq!(context.len(), 1);
     assert_eq!(context[0][3], "recalled");
@@ -214,6 +231,74 @@ async fn stream_call(proxy: &Proxy, origin: &TcpListener, body: &[u8]) -> Result
     upstream.write_all(b"0\r\n\r\n").await?;
     assert!(read_chunk(&mut client).await?.is_empty());
     Ok(stream)
+}
+
+#[tokio::test]
+async fn an_attached_image_is_shortened_and_a_json_answer_is_kept() -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        let dir = tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = record(dir.path(), &origin, false).await?;
+        let request =
+            br#"{"messages":[{"role":"user","content":[{"type":"text","text":"what is it?"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}"#;
+        let text =
+            r#"[{"type":"text","text":"fox","source":"a.png"},{"type":"result","value":42}]"#;
+        let answer =
+            serde_json::json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}]});
+        chat(&proxy, &origin, request, answer.to_string().as_bytes()).await?;
+        proxy.stop().await?;
+        let read = |args: &[&str]| String::from_utf8(stdout(cli(dir.path(), args)));
+        let turns = read(&["turn", "list"])?;
+        let id = turns.split('\t').next().unwrap();
+        let shown = read(&["turn", "show", "--turn-id", id, "--full"])?;
+        assert!(
+            shown.contains("  1 UserMessage  what is it?\n      [image_url]\n"),
+            "{shown}"
+        );
+        assert!(shown.contains(&format!("  2 Prose  {text}\n")), "{shown}");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_repeated_request_shows_both_responses_and_the_request_once() -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        let dir = tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = record(dir.path(), &origin, false).await?;
+        // The first stream breaks off, so the client asks again.
+        let (mut client, mut upstream) =
+            chat_request(proxy.addresses[0], &origin, CHAT, PROMPT).await?;
+        let part = r#"{"choices":[{"delta":{"content":"first"}}],"usage":{"total_tokens":4}}"#;
+        let frame = format!("data: {part}\n\n");
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{frame}\r\n0\r\n\r\n",
+            frame.len()
+        );
+        upstream.write_all(wire.as_bytes()).await?;
+        assert!(headers(&mut client).await?.starts_with("HTTP/1.1 200"));
+        while !read_chunk(&mut client).await?.is_empty() {}
+        wait_for(dir.path(), "exchange_finished", 1).await?;
+        let answer = r#"{"choices":[{"message":{"content":"second"},"finish_reason":"stop"}],"usage":{"total_tokens":4}}"#;
+        chat(&proxy, &origin, PROMPT, answer.as_bytes()).await?;
+        proxy.stop().await?;
+        let read = |args: &[&str]| String::from_utf8(stdout(cli(dir.path(), args)));
+        let turns = read(&["turn", "list"])?;
+        assert_eq!(turns.lines().count(), 1, "{turns}");
+        let id = turns.split('\t').next().unwrap();
+        let shown = read(&["turn", "show", "--turn-id", id])?;
+        let lines: Vec<_> = shown.lines().collect();
+        let starting = |start: &str| lines.iter().filter(|line| line.starts_with(start)).count();
+        assert_eq!(starting("request  "), 1, "{shown}");
+        assert_eq!(starting("response "), 2, "{shown}");
+        assert!(lines.contains(&"  2 Prose  first"), "{shown}");
+        assert!(lines.contains(&"  3 Prose  second"), "{shown}");
+        assert!(lines.last().unwrap().contains("  total 8  "), "{shown}");
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]
