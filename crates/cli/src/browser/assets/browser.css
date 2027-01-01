@@ -184,7 +184,7 @@ footer {
   padding: 0.65rem;
   border-radius: 0.4rem;
 }
-.metrics dt, .facts dt { color: var(--muted); font-size: 0.8rem; }
+.metrics dt, .facts dt { color: var(--muted); font-size: 0.8rem; overflow-wrap: anywhere; }
 .metrics dd, .facts dd { margin: 0; font-weight: 650; overflow-wrap: anywhere; }
 .metrics dd { font-size: 1.25rem; }
 .metrics.small dd { font-size: 1rem; }
