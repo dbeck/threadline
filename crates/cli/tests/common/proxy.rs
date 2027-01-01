@@ -44,6 +44,11 @@ impl Proxy {
     }
 
     pub async fn launch_routes(cmd: &mut AsyncCommand, routes: usize) -> Result<Self> {
+        Ok(Self::launch(cmd, routes, false).await?.0)
+    }
+
+    /// With `ui`, the browser starts too, and its address is returned.
+    pub async fn launch(cmd: &mut AsyncCommand, routes: usize, ui: bool) -> Result<(Self, String)> {
         let mut child = cmd
             .kill_on_drop(true)
             .stdout(Stdio::null())
@@ -64,12 +69,21 @@ impl Proxy {
                     .parse()?,
             );
         }
+        let mut browser = String::new();
+        if ui {
+            log.read_line(&mut browser).await?;
+            browser = browser
+                .trim()
+                .strip_prefix("captured-data browser: http://")
+                .with_context(|| browser.clone())?
+                .to_owned();
+        }
         ensure!(
             log.buffer().is_empty(),
             "unexpected output after listener addresses"
         );
         child.stderr = Some(log.into_inner());
-        Ok(Self { child, addresses })
+        Ok((Self { child, addresses }, browser))
     }
 
     pub async fn request(&self, wire: &[u8]) -> Result<BufReader<TcpStream>> {

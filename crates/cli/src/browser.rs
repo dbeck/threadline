@@ -61,21 +61,28 @@ pub fn ui_addr(value: &str) -> Result<SocketAddr> {
 pub async fn serve(root: &Path, address: SocketAddr) -> Result<()> {
     // Report a store that cannot be read before the first page is requested.
     read_page(root, |_| Ok(()))?;
-    let listener = TcpListener::bind(address)
-        .await
-        .with_context(|| format!("bind browser listener {address}"))?;
-    let address = listener.local_addr()?;
+    let listener = bind(address).await?;
     let interrupt = pin!(tokio::signal::ctrl_c());
-    let pages = async {
-        eprintln!("captured-data browser: http://{address}");
-        axum::serve(listener, router(root.to_owned(), address)).await
-    };
     // The first poll installs the handler before a client can see the address.
     tokio::select! {
         biased;
         signal = interrupt => signal.context("listen for Ctrl-C"),
-        result = pages => result.context("serve the captured-data browser"),
+        result = serve_on(listener, root.to_owned()) => result,
     }
+}
+
+pub async fn bind(address: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .with_context(|| format!("bind browser listener {address}"))
+}
+
+pub async fn serve_on(listener: TcpListener, root: PathBuf) -> Result<()> {
+    let address = listener.local_addr()?;
+    eprintln!("captured-data browser: http://{address}");
+    axum::serve(listener, router(root, address))
+        .await
+        .context("serve the captured-data browser")
 }
 
 fn router(root: PathBuf, address: SocketAddr) -> Router {

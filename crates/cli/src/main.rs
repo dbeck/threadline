@@ -12,6 +12,8 @@ mod proxy;
 mod stats;
 mod turn;
 
+const UI_ADDR: &str = "127.0.0.1:8788";
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -46,6 +48,10 @@ enum Command {
         /// With never, tags are ordinary text.
         #[arg(long, value_name = "MODE")]
         inline_thinking: Option<InlineThinking>,
+        /// Also serve local web pages that show the recorded conversations. Requires --store.
+        /// ADDR is a loopback address, 127.0.0.1:8788 by default.
+        #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = UI_ADDR, value_parser = browser::ui_addr)]
+        ui: Option<SocketAddr>,
     },
     #[command(flatten)]
     Capture(CaptureCommand),
@@ -56,7 +62,7 @@ enum CaptureCommand {
     /// Serve local web pages that show the recorded conversations.
     Browse {
         /// Loopback address of the pages.
-        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8788", value_parser = browser::ui_addr)]
+        #[arg(long, value_name = "ADDR", default_value = UI_ADDR, value_parser = browser::ui_addr)]
         addr: SocketAddr,
     },
     /// Inspect recorded HTTP exchanges.
@@ -358,17 +364,22 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ErrorKind::MissingRequiredArgument,
             "--inline-thinking requires --store <DIR>",
         ),
+        (Command::Proxy { ui: Some(_), .. }, None) => usage_error(
+            ErrorKind::MissingRequiredArgument,
+            "--ui requires --store <DIR>",
+        ),
         (
             Command::Proxy {
                 routes,
                 raw,
                 inline_thinking,
+                ui,
             },
             store,
         ) => {
             let routes = proxy::routes(&routes)
                 .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, format!("{err:#}")));
-            proxy::run(routes, store, raw, inline_thinking.unwrap_or_default())?;
+            proxy::run(routes, store, raw, inline_thinking.unwrap_or_default(), ui)?;
             Ok(ExitCode::SUCCESS)
         }
         (Command::Capture(command), Some(store)) => run_capture(store, command),
@@ -385,6 +396,29 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("{error:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_takes_an_optional_address() {
+        let route = "--route=127.0.0.1:0=http://localhost:1";
+        for (args, expected) in [
+            (&["--ui", route][..], Some("127.0.0.1:8788")),
+            (&[route, "--ui"], Some("127.0.0.1:8788")),
+            (&["--ui=127.0.0.1:8799", route], Some("127.0.0.1:8799")),
+            (&["--ui", "127.0.0.1:8799", route], Some("127.0.0.1:8799")),
+            (&[route], None),
+        ] {
+            let cli = Cli::try_parse_from([&["threadline", "proxy"], args].concat()).unwrap();
+            let Command::Proxy { ui, .. } = cli.command else {
+                panic!("not the proxy");
+            };
+            assert_eq!(ui, expected.map(|address| address.parse().unwrap()));
         }
     }
 }

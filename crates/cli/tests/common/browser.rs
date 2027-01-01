@@ -12,7 +12,8 @@ use threadline_store::Store;
 use crate::proxy;
 
 pub struct Browser {
-    pub child: Child,
+    /// The process, unless the proxy serves the pages.
+    pub child: Option<Child>,
     pub address: String,
 }
 
@@ -38,7 +39,10 @@ impl Browser {
             .strip_prefix("captured-data browser: http://")
             .unwrap_or_else(|| panic!("{line}"))
             .to_owned();
-        Self { child, address }
+        Self {
+            child: Some(child),
+            address,
+        }
     }
 
     /// Returns the status and headers, and the body.
@@ -99,8 +103,10 @@ fn join_chunks(mut body: &[u8]) -> Vec<u8> {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

@@ -208,6 +208,18 @@ selects another one. The pages have no login, so only loopback addresses are
 accepted. The browser never changes the store and can run while a proxy records
 into it. Ctrl-C stops it.
 
+The proxy can also serve the pages itself, so one process records and shows the
+conversations:
+
+```sh
+target/debug/threadline --store ./conversation proxy \
+  --route 127.0.0.1:8787=http://127.0.0.1:11434 --ui
+```
+
+`--ui=127.0.0.1:8799` selects another address. On Ctrl-C, the browser stops
+accepting connections immediately, and active exchanges have up to 30 seconds to
+finish.
+
 The overview counts the recorded data, tokens and models. A session page lists
 the turns, each titled by the message that opened it, with filters for kind and
 status. Turns of Claude Code subagents appear in the page of their main session,

@@ -20,6 +20,7 @@ async fn a_writer_panic_fails_capture_and_releases_the_store() -> Result<()> {
         Duration::from_secs(5),
         capture(
             vec![route],
+            None,
             pending(),
             move || ConversationStore::open(path),
             |_, _| panic!("injected panic"),
@@ -93,6 +94,7 @@ async fn a_later_bind_or_tls_error_releases_every_listener_and_the_store() -> Re
         ];
         let error = capture(
             routes,
+            None,
             pending(),
             move || ConversationStore::open(path),
             |receiver, store| {
@@ -233,6 +235,7 @@ async fn fail_writer(draining: bool, panic: bool) -> Result<()> {
     let (fail, trigger) = oneshot::channel();
     let server = tokio::spawn(capture(
         routes,
+        None,
         interrupt,
         || Ok(()),
         move |_, ()| {

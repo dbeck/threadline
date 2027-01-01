@@ -231,10 +231,11 @@ fn ctrl_c_stops_the_browser_beside_an_open_connection() {
     let fixture = Fixture::new();
     let mut browser = fixture.browse();
     let _open = TcpStream::connect(&browser.address).unwrap();
-    let id = browser.child.id().to_string();
+    let child = browser.child.as_mut().unwrap();
+    let id = child.id().to_string();
     let sent = Command::new("kill").args(["-INT", &id]).status().unwrap();
     assert!(sent.success());
-    assert!(browser.child.wait().unwrap().success());
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

@@ -13,6 +13,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
+use crate::browser;
+
 pub(super) struct Route {
     listen: Authority,
     upstream: Upstream,
@@ -76,14 +78,17 @@ pub(super) async fn run(
     store: Option<PathBuf>,
     retain_raw: bool,
     inline_thinking: InlineThinking,
+    ui: Option<SocketAddr>,
 ) -> Result<()> {
     let interrupt = tokio::signal::ctrl_c();
     let Some(root) = store else {
         let (_writer, failed) = oneshot::channel();
-        return serve_routes(routes, interrupt, TransportEvents::default(), failed).await;
+        return serve_routes(routes, None, interrupt, TransportEvents::default(), failed).await;
     };
+    let pages = ui.map(|address| (address, root.clone()));
     capture(
         routes,
+        pages,
         interrupt,
         move || ConversationStore::open(root),
         move |receiver, store| {
@@ -95,6 +100,7 @@ pub(super) async fn run(
 
 async fn capture<S>(
     routes: Vec<Route>,
+    pages: Option<(SocketAddr, PathBuf)>,
     interrupt: impl Future<Output = io::Result<()>>,
     open: impl FnOnce() -> Result<S> + Send + 'static,
     record: impl FnOnce(&mut EventReceiver, S) -> Result<()> + Send + 'static,
@@ -121,7 +127,7 @@ async fn capture<S>(
         result
     });
     let server_result = if opened.await.is_ok() {
-        serve_routes(routes, interrupt, events, failed).await
+        serve_routes(routes, pages, interrupt, events, failed).await
     } else {
         Ok(())
     };
@@ -133,6 +139,7 @@ async fn capture<S>(
 
 async fn serve_routes(
     routes: Vec<Route>,
+    pages: Option<(SocketAddr, PathBuf)>,
     interrupt: impl Future<Output = io::Result<()>>,
     events: TransportEvents,
     failed: oneshot::Receiver<()>,
@@ -162,6 +169,10 @@ async fn serve_routes(
         shutdown.push(stop);
     }
     drop(events);
+    let pages = match pages {
+        Some((address, root)) => Some((browser::bind(address).await?, root)),
+        None => None,
+    };
 
     tokio::pin!(interrupt);
     if !announce(&mut interrupt, prepared.iter().map(|(addr, _)| *addr)).await? {
@@ -170,6 +181,17 @@ async fn serve_routes(
     let mut running = JoinSet::new();
     for (address, server) in prepared {
         running.spawn(async move { server.await.with_context(|| format!("serve on {address}")) });
+    }
+    if let Some((listener, root)) = pages {
+        let (stop, stopped) = oneshot::channel();
+        // Its connections only read, so nothing waits for them.
+        running.spawn(async move {
+            tokio::select! {
+                _ = stopped => Ok(()),
+                result = browser::serve_on(listener, root) => result,
+            }
+        });
+        shutdown.push(stop);
     }
     supervise(running, shutdown, interrupt, failed).await
 }
