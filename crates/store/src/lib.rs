@@ -136,7 +136,7 @@ fn indexed_size(db: &Connection, hash: &str, relative: &str) -> Result<Option<i6
     let mut statement = db.prepare_cached("SELECT bytes, codec, path FROM blob WHERE hash = ?1")?;
     let mut rows = statement.query([hash])?;
     rows.next()?
-        .map(|row| checked_size(row, relative))
+        .map(|row| checked_size(row, relative).with_context(|| format!("blob {hash}")))
         .transpose()
 }
 

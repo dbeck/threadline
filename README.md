@@ -226,6 +226,13 @@ which needs a recording made with `--raw`. Content is shown in parts of 128 KiB,
 binary data as hexadecimal. The page checks the whole content against its hash and
 offers the original bytes as a download.
 
+The search first looks for a session, turn, step or section by the start of its ID,
+for a content reference or hash, and for a whole exchange ID or ID from the provider. If
+it finds none, it searches the text of steps and sections, newest first. Unlike
+`step search`, this includes the system prompt. A page ends after 50 matches or half a
+second, but always finishes the content it is reading. **Resume search** continues the
+search. A missing or damaged file is reported as an error.
+
 Some thinking arrives only as a signature without text. The page then shows the
 size and label of the signature and explains how to ask for readable summaries.
 
@@ -337,7 +344,8 @@ the turn ID into `turn steps` to read the rest of the turn.
 
 Matching steps appear in the same order as in `step list`. Use `--limit N` to
 request up to N matches instead of 20. A text without matches produces empty
-output. The search does not cover sections such as the system prompt.
+output. The search does not cover sections such as the system prompt, which the
+search of [`browse`](#browse-recorded-conversations) does.
 
 Each content is verified before it is searched. If a file is missing or damaged,
 the command prints the error, leaves stdout empty, and exits with code 1.

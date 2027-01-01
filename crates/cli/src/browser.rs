@@ -95,6 +95,7 @@ fn router(root: PathBuf, address: SocketAddr) -> Router {
         .route("/sections/{id}", get(section))
         .route("/blobs/{hash}", get(blob))
         .route("/blobs/{hash}/download", get(download))
+        .route("/search", get(search))
         .route("/assets/browser.css", get(css))
         .route("/assets/browser.js", get(js))
         .fallback(not_found)
@@ -228,6 +229,30 @@ async fn blob(
     Query(query): Query<ContentQuery>,
 ) -> Response {
     run(state, move |store| view::blob(store, &hash, query.offset)).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SearchQuery {
+    q: String,
+    session: String,
+    kind: String,
+    direction: String,
+    after: Option<String>,
+}
+
+async fn search(State(state): State<AppState>, Query(query): Query<SearchQuery>) -> Response {
+    run(state, move |store| {
+        view::search(
+            store,
+            &query.q,
+            &query.session,
+            &query.kind,
+            &query.direction,
+            query.after.as_deref(),
+        )
+    })
+    .await
 }
 
 async fn download(State(state): State<AppState>, UrlPath(hash): UrlPath<String>) -> Response {

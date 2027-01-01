@@ -4,14 +4,15 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{blobs, checked_size, schema};
 
-#[derive(Clone, Copy)]
-pub(super) enum ReferenceTarget {
+/// What a content reference points to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceTarget {
     Step,
     Section,
 }
 
 impl ReferenceTarget {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Step => "step",
             Self::Section => "section",

@@ -17,7 +17,7 @@ const TOOL_PREVIEW: u64 = 16 * 1024;
 const CONTEXT_PREVIEW: i64 = 50;
 
 pub(super) const OPAQUE_THINKING: &str = "OpaqueThinking";
-const STEP_KINDS: [&str; 21] = [
+pub(super) const STEP_KINDS: [&str; 21] = [
     "UserContext",
     "UserMessage",
     "CompactionSummary",

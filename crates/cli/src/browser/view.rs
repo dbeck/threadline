@@ -1,6 +1,8 @@
+mod search;
 mod step;
 mod turn;
 
+pub use search::search;
 pub use step::{blob, section, step};
 pub use turn::{full_step_content, turn};
 
@@ -38,6 +40,12 @@ fn layout(root: &Path, title: &str, content: Markup) -> Markup {
                     nav aria-label="Store navigation" {
                         a class="brand" href="/" { "Threadline" }
                         a href="/sessions" { "Sessions" }
+                        a href="/search" { "Search" }
+                    }
+                    form class="find" action="/search" method="get" role="search" {
+                        label class="sr-only" for="header-query" { "Find captured content or an identifier" }
+                        input id="header-query" name="q" type="search" placeholder="Find text, ID, reference, hash";
+                        button type="submit" { "Find" }
                     }
                 }
                 div class="storeline" {

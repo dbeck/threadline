@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Params, Row, Transaction, params};
@@ -11,7 +12,10 @@ use sha2::{Digest, Sha256};
 pub use crate::conversation::{SectionRow, SessionGroup, SessionRow, StepRow, TurnRow};
 
 use crate::context::{ContextEntry, context_entries};
-use crate::reference::ReferenceTarget::Step;
+pub use crate::reference::ReferenceTarget;
+use crate::reference::ReferenceTarget::{Section, Step};
+use crate::search::{Search, search};
+pub use crate::search::{SearchCursor, SearchMatch};
 use crate::section::{read_sections, step_sections};
 use crate::stats::{StoreStats, read_store_stats};
 use crate::usage::{Responses, UsageTotals, read_usage};
@@ -75,6 +79,38 @@ pub struct BlobWindow {
     pub next: Option<usize>,
     /// Whether the whole content matches its hash.
     pub verified: bool,
+}
+
+const SEARCH_PAGE: usize = 50;
+const SEARCH_TIME: Duration = Duration::from_millis(500);
+
+/// The first objects that a search text names.
+#[derive(Default)]
+pub struct DirectMatches {
+    pub matches: Vec<DirectMatch>,
+    /// Whether more objects have the same start of an ID or the same attribute.
+    pub more: bool,
+}
+
+/// An object that a search text names exactly or by the start of its ID.
+pub struct DirectMatch {
+    pub target: DirectTarget,
+    pub id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectTarget {
+    Session,
+    Turn,
+    Step,
+    Section,
+    StepReference,
+    SectionReference,
+    ContentHash,
+    /// A step that this exchange recorded.
+    ExchangeId,
+    /// A step with this provider, response or call ID.
+    ProviderId,
 }
 
 /// Read everything that `page` asks for from one state of the store.
@@ -434,6 +470,119 @@ impl BrowserStore<'_> {
             |row| row.get(0),
         )?;
         Ok(count)
+    }
+
+    /// Find what a reference, a content hash, the start of an ID, or a
+    /// whole exchange or provider ID names.
+    pub fn direct_matches(&self, text: &str) -> Result<DirectMatches> {
+        let one = |target, id: &str| DirectMatches {
+            matches: vec![DirectMatch {
+                target,
+                id: id.to_owned(),
+            }],
+            more: false,
+        };
+        for (reference, target, sql) in [
+            (
+                Step,
+                DirectTarget::StepReference,
+                "SELECT 1 FROM step WHERE step_id = ?1 AND kind = ?2 AND content_hash = ?3",
+            ),
+            (
+                Section,
+                DirectTarget::SectionReference,
+                "SELECT 1 FROM section WHERE section_id = ?1 AND kind = ?2 AND content_hash = ?3",
+            ),
+        ] {
+            if let Ok((kind, id, hash)) = reference.parse_reference(text)
+                && self.tx.prepare(sql)?.exists([id, kind, hash])?
+            {
+                return Ok(one(target, id));
+            }
+        }
+        if let Ok(relative) = blobs::relative_path(text)
+            && indexed_size(&self.tx, text, &relative)?.is_some()
+        {
+            return Ok(one(DirectTarget::ContentHash, text));
+        }
+        let mut direct = DirectMatches::default();
+        let find =
+            |direct: &mut DirectMatches, target, sql: &str, value: &str, limit| -> Result<()> {
+                let mut statement = self.tx.prepare(&format!("{sql} LIMIT {}", limit + 1))?;
+                let matches = statement.query_map([value], |row| {
+                    let id = row.get(0)?;
+                    Ok(DirectMatch { target, id })
+                })?;
+                for (index, found) in matches.enumerate() {
+                    if index < limit {
+                        direct.matches.push(found?);
+                    } else {
+                        direct.more = true;
+                    }
+                }
+                Ok(())
+            };
+        if text.len() >= 8 {
+            let escaped = text
+                .replace('\\', r"\\")
+                .replace('%', r"\%")
+                .replace('_', r"\_");
+            for (target, table) in [
+                (DirectTarget::Session, "session"),
+                (DirectTarget::Turn, "turn"),
+                (DirectTarget::Step, "step"),
+                (DirectTarget::Section, "section"),
+            ] {
+                let sql = format!(
+                    "SELECT {table}_id FROM {table} WHERE {table}_id LIKE ?1 ESCAPE '\\'
+                     ORDER BY {table}_id"
+                );
+                find(&mut direct, target, &sql, &format!("{escaped}%"), 2)?;
+            }
+        }
+        if !direct.matches.is_empty() {
+            return Ok(direct);
+        }
+        find(
+            &mut direct,
+            DirectTarget::ExchangeId,
+            "SELECT step_id FROM step WHERE exchange_id = ?1 ORDER BY ts_us, seq, step_id",
+            text,
+            4,
+        )?;
+        find(
+            &mut direct,
+            DirectTarget::ProviderId,
+            "SELECT step_id FROM step
+             WHERE response_id = ?1 OR provider_id = ?1 OR call_id = ?1
+             ORDER BY step_id",
+            text,
+            4,
+        )?;
+        Ok(direct)
+    }
+
+    /// Search steps and sections for a text, starting after the last item that
+    /// an earlier page examined. Returns where the next page continues.
+    pub fn search(
+        &self,
+        text: &str,
+        session_id: &str,
+        kind: &str,
+        direction: &str,
+        after: Option<&SearchCursor>,
+    ) -> Result<(Vec<SearchMatch>, Option<SearchCursor>)> {
+        let query = Search {
+            text,
+            session_id: Some(session_id).filter(|id| !id.is_empty()),
+            kind,
+            direction,
+            sections: true,
+            after,
+            limit: SEARCH_PAGE,
+            time: Some(SEARCH_TIME),
+        };
+        search(&self.tx, self.root, &query)
     }
 
     /// The start of a text without checking its hash, which would read the
