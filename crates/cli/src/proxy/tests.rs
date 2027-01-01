@@ -3,7 +3,13 @@ use std::future::pending;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
+
+/// Held by tests that start a process or bind a port again. A new process has
+/// copies of all open listeners until its program starts, so a port that was
+/// just closed can still be in use.
+static PORTS: Mutex<()> = Mutex::const_new(());
 
 #[tokio::test]
 async fn a_writer_panic_fails_capture_and_releases_the_store() -> Result<()> {
@@ -37,6 +43,7 @@ async fn reserve_address() -> Result<(SocketAddr, [TcpStream; 2])> {
 
 #[tokio::test]
 async fn a_later_bind_or_tls_error_releases_every_listener_and_the_store() -> Result<()> {
+    let _ports = PORTS.lock().await;
     // Only the child should see the missing trust roots.
     if std::env::var_os("THREADLINE_TEST_BAD_ROOTS").is_none() {
         let dir = tempfile::tempdir()?;
@@ -195,6 +202,7 @@ async fn normal_writer_exit_does_not_mask_a_drain_deadline() -> Result<()> {
 
 #[tokio::test]
 async fn a_failed_writer_cancels_both_backpressured_listeners_even_during_drain() -> Result<()> {
+    let _ports = PORTS.lock().await;
     for draining in [false, true] {
         for panic in [false, true] {
             timeout(Duration::from_secs(8), fail_writer(draining, panic)).await??;
