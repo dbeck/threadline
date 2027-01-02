@@ -9,6 +9,7 @@ use threadline_capture::InlineThinking;
 mod browser;
 mod exchange;
 mod proxy;
+mod script;
 mod stats;
 mod turn;
 
@@ -52,6 +53,10 @@ enum Command {
         /// ADDR is a loopback address, 127.0.0.1:8788 by default.
         #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = UI_ADDR, value_parser = browser::ui_addr)]
         ui: Option<SocketAddr>,
+        /// Run a Rhai script that receives the recorded steps, turns and sessions.
+        /// Repeat --script to run several. Requires --store.
+        #[arg(long = "script", value_name = "PATH")]
+        scripts: Vec<PathBuf>,
     },
     #[command(flatten)]
     Capture(CaptureCommand),
@@ -368,18 +373,31 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ErrorKind::MissingRequiredArgument,
             "--ui requires --store <DIR>",
         ),
+        (Command::Proxy { scripts, .. }, None) if !scripts.is_empty() => usage_error(
+            ErrorKind::MissingRequiredArgument,
+            "--script requires --store <DIR>",
+        ),
         (
             Command::Proxy {
                 routes,
                 raw,
                 inline_thinking,
                 ui,
+                scripts,
             },
             store,
         ) => {
             let routes = proxy::routes(&routes)
                 .unwrap_or_else(|err| usage_error(ErrorKind::ValueValidation, format!("{err:#}")));
-            proxy::run(routes, store, raw, inline_thinking.unwrap_or_default(), ui)?;
+            let scripts = script::read(&scripts)?;
+            proxy::run(
+                routes,
+                store,
+                raw,
+                inline_thinking.unwrap_or_default(),
+                ui,
+                scripts,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         (Command::Capture(command), Some(store)) => run_capture(store, command),

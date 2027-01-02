@@ -44,16 +44,14 @@ impl Proxy {
     }
 
     pub async fn launch_routes(cmd: &mut AsyncCommand, routes: usize) -> Result<Self> {
-        Ok(Self::launch(cmd, routes, false).await?.0)
+        Ok(Self::launch(cmd.stdout(Stdio::null()), routes, false)
+            .await?
+            .0)
     }
 
     /// With `ui`, the browser starts too, and its address is returned.
     pub async fn launch(cmd: &mut AsyncCommand, routes: usize, ui: bool) -> Result<(Self, String)> {
-        let mut child = cmd
-            .kill_on_drop(true)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = cmd.kill_on_drop(true).stderr(Stdio::piped()).spawn()?;
         let mut log = BufReader::new(child.stderr.take().unwrap());
         let mut addresses = Vec::with_capacity(routes);
         for _ in 0..routes {

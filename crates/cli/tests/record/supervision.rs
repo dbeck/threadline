@@ -23,6 +23,14 @@ async fn usage_errors_leave_the_store_and_listener_untouched() -> Result<()> {
             .await?;
         assert_error(missing, 2, "--inline-thinking requires --store");
     }
+    let missing = Command::new(BIN)
+        .args(args)
+        .args(["--script", "absent.rhai"])
+        .output()
+        .await?;
+    assert_error(missing, 2, "--script requires --store");
+    let unreadable = [&args[..], &["--script", "absent.rhai"]].concat();
+    assert_error(cli(&root, &unreadable), 1, "read script absent.rhai");
     let unknown = [&with_mode[..], &["sometimes"]].concat();
     assert_error(cli(&root, &unknown), 2, "expected auto, always or never");
     assert!(!root.exists());

@@ -195,6 +195,73 @@ one `interrupted` issue. If the response outcome was already committed, it
 stands even if the HTTP connection had yet to close. Recovery leaves raw
 chunks as recorded and never reparses them.
 
+## Run scripts
+
+A [Rhai](https://rhai.rs/book/) script can react to a conversation while it is being
+recorded. This one prints every answer and the number of steps in each finished turn.
+Save it as `answers.rhai`:
+
+```rust
+fn on_step_completed(step) {
+    if step.direction == "response" && step.kind == "Prose" {
+        log("info", content(step.content_ref));
+    }
+}
+
+fn on_turn_completed(turn) {
+    let steps = turn_steps(turn.turn_id);
+    log("info", `turn ${turn.seq} is complete after ${steps.len} steps`);
+}
+```
+
+```sh
+target/debug/threadline --store ./conversation proxy \
+  --route 127.0.0.1:8787=http://127.0.0.1:11434 --script answers.rhai
+```
+
+Repeat `--script` to run several scripts. Scripts observe only: they change neither the
+traffic nor the recording, and a slow or failing script delays neither.
+
+A script defines a function for each event it wants:
+
+| Function | Called with |
+| --- | --- |
+| `on_step_completed` | A step that was recorded |
+| `on_turn_completed`, `on_turn_terminated` | A turn that ended, or that a new message replaced before it was complete |
+| `on_turn_updated` | A turn whose kind was corrected, for example to `side` |
+| `on_session_completed` | A session that another one replaced |
+| `on_model_event` | Each of these events, after the function above |
+
+The argument holds the recorded fields of the step, turn or session, with the event name in
+`type` and an ID in `event_id`. Values that were not recorded are `()`. A step with content
+also has a `content_ref`. Inside these functions, `this` is a map that keeps its values
+between calls.
+
+Events are sent once, after the data is stored, and a restart does not repeat them.
+Events that a script has not handled when the proxy stops are lost.
+
+These functions read what is stored at the time of the call:
+
+| Function | Returns |
+| --- | --- |
+| `content(content_ref)` | The text of a step or section |
+| `step_by_id(id)`, `turn_by_id(id)`, `session_by_id(id)`, `section_by_id(id)` | The recorded fields |
+| `session_turns(session_id)` | The turns of a session |
+| `turn_steps(turn_id)` | The ID, number, kind and `content_ref` of each step |
+| `step_sections(step_id)` | The ID, position, kind and `content_ref` of each section, such as the system prompt |
+| `context_entries(step_id)` | The earlier steps that a `UserContext` step recalls. `target_id` is the ID of the recalled step |
+
+Scripts can also call:
+
+- `log(level, message)` to write a message. The level is `trace`, `debug`, `info`, `warn` or
+  `error`.
+- `parse_json(text)` to turn JSON into maps and arrays.
+- `window_view(text, position)` to shorten long text to its start, the part at a byte
+  position and its end.
+
+Messages and script errors go to stdout. Set `RUST_LOG` to choose the levels, which start at
+`info` by default. Scripts can print prompts and answers, so treat this output as sensitive.
+
 ## Browse recorded conversations
 
 Show the recorded sessions as web pages on the local machine.

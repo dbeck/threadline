@@ -331,6 +331,26 @@ impl BrowserStore<'_> {
             .with_context(|| format!("turn not found: {id}"))
     }
 
+    /// The recorded fields of a turn, without its counts.
+    pub fn turn_row(&self, id: &str) -> Result<TurnRow> {
+        self.tx
+            .prepare("SELECT * FROM turn WHERE turn_id = ?1")?
+            .query_row([id], turn_row)
+            .optional()?
+            .with_context(|| format!("turn not found: {id}"))
+    }
+
+    /// All turns of a session in order, without their counts.
+    pub fn session_turns(&self, session_id: &str) -> Result<Vec<TurnRow>> {
+        let mut statement = self
+            .tx
+            .prepare("SELECT * FROM turn WHERE session_id = ?1 ORDER BY seq")?;
+        let turns = statement
+            .query_map([session_id], turn_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(turns)
+    }
+
     /// List the steps of a turn in order, starting after a sequence number. An
     /// empty kind or direction matches every step. A result is left out if its
     /// call is in the same turn and matches too, because it is shown there.
@@ -385,6 +405,13 @@ impl BrowserStore<'_> {
         read_sections(&self.tx, "section_id = ?1", id)?
             .pop()
             .with_context(|| format!("section not found: {id}"))
+    }
+
+    /// The reference that `section content` accepts.
+    pub fn section_reference(&self, section: &SectionRow) -> Result<Option<String>> {
+        let format =
+            |hash: &String| Section.format_reference(&section.kind, &section.section_id, hash);
+        section.content_hash.as_ref().map(format).transpose()
     }
 
     /// The results of these calls in any turn of their session.

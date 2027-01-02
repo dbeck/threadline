@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::Connection;
 
 use crate::{blobs, checked_size, schema};
 
@@ -54,9 +55,19 @@ impl ReferenceTarget {
     }
 
     pub(super) fn read_content(self, root: &Path, reference: &str) -> Result<Vec<u8>> {
-        let (kind, id, hash) = self.parse_reference(reference)?;
-        let relative = blobs::relative_path(hash)?;
+        let fields = self.parse_reference(reference)?;
         let db = schema::open_read_only(&root.join("store.db"))?;
+        self.find_content(&db, root, fields)?
+            .with_context(|| format!("no indexed content matches {reference}"))
+    }
+
+    fn find_content(
+        self,
+        db: &Connection,
+        root: &Path,
+        (kind, id, hash): (&str, &str, &str),
+    ) -> Result<Option<Vec<u8>>> {
+        let relative = blobs::relative_path(hash)?;
         let sql = match self {
             Self::Step => {
                 "SELECT b.bytes, b.codec, b.path
@@ -73,15 +84,32 @@ impl ReferenceTarget {
             .prepare(sql)
             .with_context(|| format!("cannot query captured {}s", self.name()))?;
         let mut rows = statement.query([id, kind, hash])?;
-        let row = rows
-            .next()?
-            .with_context(|| format!("no indexed content matches {reference}"))?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
         let size = checked_size(row, &relative).with_context(|| format!("blob {hash}"))?;
         if let Self::Section = self
             && let Some(section_bytes) = row.get::<_, Option<i64>>("section_bytes")?
         {
             ensure!(section_bytes == size, "size mismatch for section {id}");
         }
-        blobs::read(&root.join("blobs").join(relative), hash, size)
+        blobs::read(&root.join("blobs").join(relative), hash, size).map(Some)
     }
+}
+
+/// Read verified content by the reference of a step or a section.
+pub fn read_content(root: impl AsRef<Path>, reference: &str) -> Result<Vec<u8>> {
+    use ReferenceTarget::{Section, Step};
+    let root = root.as_ref();
+    let fields = Step
+        .parse_reference(reference)
+        .ok()
+        .context("expected a step or section reference of the form $kind:id:hash")?;
+    let db = schema::open_read_only(&root.join("store.db"))?;
+    for target in [Step, Section] {
+        if let Some(content) = target.find_content(&db, root, fields)? {
+            return Ok(content);
+        }
+    }
+    bail!("no indexed content matches {reference}")
 }

@@ -27,6 +27,7 @@ pub use raw::{
     RawOutcome, list_raw_exchanges, raw_exchange_events, write_raw_exchange_content,
     write_raw_exchange_content_with,
 };
+pub use reference::read_content;
 pub use schema::VERSION as SCHEMA_VERSION;
 pub use search::{StepMatch, search_steps};
 pub use section::{TurnSection, TurnSections, read_section_content, turn_sections_by_id};

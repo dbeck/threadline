@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -34,7 +35,8 @@ async fn start(root: &Path, origin: &TcpListener) -> Result<(Proxy, Browser)> {
     let mut cmd = Command::new(BIN);
     cmd.arg("--store").arg(root).args(["proxy", "--route"]);
     cmd.arg(format!("127.0.0.1:0=http://{}", origin.local_addr()?))
-        .arg("--ui=127.0.0.1:0");
+        .arg("--ui=127.0.0.1:0")
+        .stdout(Stdio::null());
     let (proxy, address) = Proxy::launch(&mut cmd, 1, true).await?;
     let child = None;
     Ok((proxy, Browser { child, address }))

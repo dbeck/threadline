@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::browser;
+use crate::script::{self, Script};
 
 pub(super) struct Route {
     listen: Authority,
@@ -79,6 +80,7 @@ pub(super) async fn run(
     retain_raw: bool,
     inline_thinking: InlineThinking,
     ui: Option<SocketAddr>,
+    scripts: Vec<Script>,
 ) -> Result<()> {
     let interrupt = tokio::signal::ctrl_c();
     let Some(root) = store else {
@@ -90,9 +92,12 @@ pub(super) async fn run(
         routes,
         pages,
         interrupt,
-        move || ConversationStore::open(root),
-        move |receiver, store| {
-            threadline_capture::record(receiver, store, retain_raw, inline_thinking)
+        move || {
+            let store = ConversationStore::open(&root)?;
+            Ok((store, script::start(scripts, &root)?))
+        },
+        move |receiver, (store, model_events)| {
+            threadline_capture::record(receiver, store, retain_raw, inline_thinking, model_events)
         },
     )
     .await

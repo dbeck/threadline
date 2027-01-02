@@ -1,5 +1,6 @@
 use anyhow::{Result, ensure};
 use rusqlite::params;
+use serde::Serialize;
 
 use super::input::{BlobReferences, SessionGroup};
 
@@ -13,7 +14,7 @@ pub struct SessionRow {
     pub last_ts_us: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct TurnRow {
     pub turn_id: String,
     pub session_id: String,
@@ -25,7 +26,7 @@ pub struct TurnRow {
     pub ended_ts_us: Option<i64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct StepRow {
     pub step_id: String,
     pub turn_id: Option<String>,
@@ -64,7 +65,7 @@ pub struct StepRow {
     pub provenance: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct SectionRow {
     pub section_id: String,
     pub step_id: String,

@@ -4,6 +4,7 @@ pub mod decode;
 mod exchange;
 mod fields;
 mod message;
+mod model_events;
 mod openai;
 mod response;
 pub mod signature;
@@ -11,6 +12,7 @@ mod sse;
 mod text;
 
 pub use exchange::ExchangeCapture;
+pub use model_events::ModelEventBus;
 pub use text::InlineThinking;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,13 +30,17 @@ pub fn record(
     mut store: ConversationStore,
     retain_raw: bool,
     inline_thinking: InlineThinking,
+    mut model_events: ModelEventBus,
 ) -> Result<()> {
     let mut capture = ExchangeCapture::new(&mut store).with_inline_thinking(inline_thinking);
     if retain_raw {
         capture = capture.with_raw();
     }
     while let Some(event) = receiver.blocking_recv() {
-        capture.apply(&event)?;
+        let (_, committed) = capture.apply(&event)?;
+        for event in committed {
+            model_events.publish(event);
+        }
     }
     store.close()
 }
