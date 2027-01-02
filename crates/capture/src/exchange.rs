@@ -6,13 +6,16 @@ use std::rc::Rc;
 use anyhow::Result;
 use serde_json::Value;
 use threadline_store::conversation::{
-    HarnessIdentity, ModelEvent, ParsedCapture, ParsedEvent, Request,
+    HarnessIdentity, ModelEvent, ParsedCapture, ParsedEvent, Request, ResponseOutcome,
 };
 use threadline_store::{CaptureIssue, ContentWriter, ConversationStore, IssueKind};
 use threadline_transport::events::{ContentHeaders, EventKind, Protocol, TransportEvent};
 use uuid::Uuid;
 
+use crate::completion::CompletionFields;
 use crate::decode::ContentEncoding;
+use crate::events::{Event, EventBus, ExchangeMeta, RequestHeaders, ResponseIdentity};
+use crate::exchange_events::ExchangeEvents;
 use crate::response::{Response, ResponseHead};
 use crate::text::InlineThinking;
 use crate::{anthropic, cause_name, event_record, identity, micros, openai};
@@ -24,6 +27,7 @@ pub struct ExchangeCapture<'a> {
     exchanges: HashMap<Uuid, Exchange>,
     retain_raw: bool,
     inline_thinking: InlineThinking,
+    events: EventBus,
 }
 
 impl<'a> ExchangeCapture<'a> {
@@ -33,6 +37,7 @@ impl<'a> ExchangeCapture<'a> {
             exchanges: HashMap::new(),
             retain_raw: false,
             inline_thinking: InlineThinking::default(),
+            events: EventBus::default(),
         }
     }
 
@@ -47,11 +52,18 @@ impl<'a> ExchangeCapture<'a> {
         self
     }
 
+    /// Sends the events of each exchange to the subscribers of `events`.
+    pub fn with_events(mut self, events: EventBus) -> Self {
+        self.events = events;
+        self
+    }
+
     pub fn apply(&mut self, event: &TransportEvent) -> Result<(Option<i64>, Vec<ModelEvent>)> {
         let id = event.exchange_id;
         let ts_us = micros(event.observed_at)?;
         let raw = self.retain_raw.then(|| event_record(event)).transpose()?;
         let mut capture = ParsedCapture::new(id, event.sequence);
+        let mut script_events = Vec::new();
         if let EventKind::RequestStarted {
             protocol,
             connection_id,
@@ -65,6 +77,29 @@ impl<'a> ExchangeCapture<'a> {
             let identity = identity(headers);
             let protocol = protocol.select(path.unwrap_or_default());
             let kind = RequestKind::classify(protocol, method.as_str(), path, content_headers);
+            let mut events = ExchangeEvents::new(
+                self.events.has_subscribers(),
+                ExchangeMeta {
+                    exchange_id: id.to_string(),
+                    connection_id: connection_id.to_string(),
+                    method: method.to_string(),
+                    path: path.unwrap_or_default().to_owned(),
+                    protocol: protocol.name(),
+                },
+                content_headers,
+                event.observed_at,
+            );
+            events.push(Event::ExchangeStarted {
+                headers: RequestHeaders {
+                    user_agent: headers.user_agent.clone(),
+                    sdk_fingerprint: headers.sdk_fingerprint.clone(),
+                    retry_count: headers.retry_count,
+                    anthropic_version: headers.anthropic_version.clone(),
+                    anthropic_beta: headers.anthropic_beta.clone(),
+                },
+                session_id: identity.as_ref().map(|id| id.harness_id.clone()),
+            });
+            script_events = events.take();
             capture.inputs.push(ParsedEvent::ExchangeStarted {
                 ts_us,
                 connection_id: Some(connection_id.to_string()),
@@ -96,10 +131,12 @@ impl<'a> ExchangeCapture<'a> {
                     kind,
                     upload: Some(upload),
                     response: None,
+                    events,
                 },
             );
         } else if let Some(exchange) = self.exchanges.get_mut(&id) {
             exchange.observe(event, ts_us, &mut capture)?;
+            script_events = exchange.events.take();
             if matches!(
                 event.kind,
                 EventKind::Completed { .. } | EventKind::Failed { .. }
@@ -107,7 +144,11 @@ impl<'a> ExchangeCapture<'a> {
                 self.exchanges.remove(&id);
             }
         }
-        self.store.apply(capture, raw)
+        let committed = self.store.apply(capture, raw)?;
+        for event in script_events {
+            self.events.publish(event);
+        }
+        Ok(committed)
     }
 }
 
@@ -181,6 +222,7 @@ struct Exchange {
     kind: RequestKind,
     upload: Option<Upload>,
     response: Option<Response>,
+    events: ExchangeEvents,
 }
 
 impl Exchange {
@@ -248,7 +290,10 @@ impl Exchange {
                     capture,
                 );
                 for (observed, bytes) in early.chunks {
-                    response.push(&bytes, capture, observed);
+                    response.push(&bytes, capture, observed, &mut self.events);
+                }
+                if response.has_frames() {
+                    self.events.take_whole_body();
                 }
                 self.response = Some(response);
             }
@@ -263,9 +308,11 @@ impl Exchange {
         ts_us: i64,
         capture: &mut ParsedCapture,
     ) -> Result<()> {
+        self.events.set_time(event.observed_at);
         match &event.kind {
             EventKind::RequestStarted { .. } => unreachable!(),
             EventKind::RequestChunk { bytes, .. } => {
+                self.events.request_chunk(bytes);
                 if let Some(upload) = &mut self.upload
                     && upload.write(bytes).is_err()
                 {
@@ -275,15 +322,25 @@ impl Exchange {
                 }
             }
             EventKind::RequestComplete { bytes } => {
-                self.complete_upload(event, ts_us, (*bytes).try_into()?, capture)?;
+                let bytes = (*bytes).try_into()?;
+                self.events.request_complete(bytes, true);
+                self.complete_upload(event, ts_us, bytes, capture)?;
             }
             EventKind::ResponseStarted {
                 status,
                 headers,
                 content_headers,
             } => {
-                let head =
-                    ResponseHead::record(status.as_u16(), headers, content_headers, capture, ts_us);
+                let status = status.as_u16();
+                let head = ResponseHead::record(
+                    status,
+                    headers,
+                    content_headers,
+                    capture,
+                    ts_us,
+                    &mut self.events,
+                );
+                self.events.collect_body(status, content_headers);
                 match &mut self.kind {
                     RequestKind::Chat => {
                         let response = Response::start(
@@ -293,6 +350,9 @@ impl Exchange {
                             head,
                             capture,
                         );
+                        if response.has_frames() {
+                            self.events.take_whole_body();
+                        }
                         self.response = Some(response);
                     }
                     RequestKind::Pending(early) => {
@@ -305,8 +365,9 @@ impl Exchange {
                 }
             }
             EventKind::ResponseChunk { bytes, .. } => {
+                self.events.response_chunk(bytes);
                 if let Some(response) = &mut self.response {
-                    response.push(bytes, capture, ts_us);
+                    response.push(bytes, capture, ts_us, &mut self.events);
                 } else if let RequestKind::Pending(Some(early)) = &mut self.kind {
                     early.chunks.push((ts_us, bytes.to_vec()));
                 }
@@ -316,6 +377,7 @@ impl Exchange {
                 let res_bytes = body.response_bytes.try_into()?;
                 let duration_ms = ts_us.saturating_sub(self.started_us).max(0) / 1000;
                 if self.upload.take().is_some() {
+                    self.events.request_complete(req_bytes, false);
                     capture.inputs.push(ParsedEvent::RequestComplete {
                         ts_us,
                         complete: false,
@@ -328,8 +390,20 @@ impl Exchange {
                 let sections = self
                     .response
                     .take()
-                    .map(|r| r.finish(capture, ts_us, failed))
+                    .map(|r| r.finish(capture, ts_us, failed, &mut self.events))
                     .unwrap_or_default();
+                if let Some(body) = self.events.take_whole_body()
+                    && !failed
+                {
+                    self.events
+                        .send_whole_body(&body, ResponseIdentity::default());
+                    self.events.response_complete(
+                        &CompletionFields::default(),
+                        None,
+                        ResponseOutcome::Complete,
+                        res_bytes,
+                    );
+                }
                 let terminal = if let EventKind::Failed {
                     cause,
                     provider_status,
@@ -337,6 +411,10 @@ impl Exchange {
                     ..
                 } = &event.kind
                 {
+                    if proxy_status.is_some() {
+                        let error = cause_name(*cause);
+                        self.events.push(Event::UpstreamFailed { error });
+                    }
                     ParsedEvent::UpstreamFailed {
                         ts_us,
                         req_bytes: Some(req_bytes),
@@ -356,13 +434,18 @@ impl Exchange {
                         sections,
                     }
                 };
+                self.events.push(Event::ExchangeFinished {
+                    req_bytes,
+                    res_bytes,
+                    duration_ms,
+                });
                 capture.inputs.push(terminal);
             }
         }
         if self.upload.is_none()
             && let Some(response) = self.response.take_if(|r| r.ready())
         {
-            response.finish(capture, ts_us, false);
+            response.finish(capture, ts_us, false, &mut self.events);
         }
         Ok(())
     }
@@ -383,7 +466,7 @@ pub(super) fn unparsed(
     });
 }
 
-enum Upload {
+pub(super) enum Upload {
     Decoding {
         body: DecodedBody,
         decoder: Box<dyn ContentWriter>,
@@ -393,7 +476,7 @@ enum Upload {
 }
 
 impl Upload {
-    fn start(method: &str, headers: &ContentHeaders) -> Result<Self> {
+    pub fn start(method: &str, headers: &ContentHeaders) -> Result<Self> {
         let body = DecodedBody::default();
         let decoder = ContentEncoding::from_headers(headers)?.decoder(
             method,
@@ -403,14 +486,14 @@ impl Upload {
         Ok(Self::Decoding { body, decoder })
     }
 
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Decoding { decoder, .. } => decoder.write_all(bytes),
             Self::Skipped | Self::Failed(_) => Ok(()),
         }
     }
 
-    fn finish(self) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn finish(self) -> Result<Option<Vec<u8>>, &'static str> {
         match self {
             Self::Decoding { body, decoder } => {
                 decoder

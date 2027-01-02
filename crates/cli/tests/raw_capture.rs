@@ -557,6 +557,7 @@ async fn pause_and_resume_capture() -> Result<()> {
             true,
             Default::default(),
             Default::default(),
+            Default::default(),
         )
     });
     let origin = TcpListener::bind("127.0.0.1:0").await?;

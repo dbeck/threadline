@@ -6,8 +6,11 @@ use threadline_store::conversation::{ParsedCapture, ParsedEvent, Section, Usage}
 
 use super::content::{BlockContent, ContentBlock, is_call, take_string};
 use crate::completion::{self, Completion as _, CompletionFields};
+use crate::events::ResponseBlock;
+use crate::exchange_events::ResponseText;
 use crate::fields::{Fields, count, detail, store_extras};
 use crate::message::{INCOMPLETE_CALL, call_section};
+use crate::text::{InlineSplitter, InlineThinking};
 
 const MALFORMED_BLOCK: &str = "malformed content block";
 
@@ -57,6 +60,8 @@ struct Message {
 struct BlockDraft {
     fields: Fields,
     input: Option<String>,
+    /// Splits the text for scripts like the text of an OpenAI answer.
+    inline: InlineSplitter,
     unknown: Vec<Value>,
     malformed: bool,
 }
@@ -81,6 +86,7 @@ impl completion::Completion for Completion {
         streaming: bool,
         capture: &mut ParsedCapture,
         ts_us: i64,
+        text: &mut ResponseText,
     ) -> Result<(), &'static str> {
         if self.stopped || self.fields.provider_error {
             return Ok(());
@@ -90,9 +96,10 @@ impl completion::Completion for Completion {
             Event::Message(message) if !streaming => {
                 let blocks = self.start(message)?.ok_or("missing completion message")?;
                 for (index, block) in blocks.into_iter().enumerate() {
-                    self.store_block(index, BlockDraft::new(block), true, capture, ts_us);
+                    let block = BlockDraft::new(block, text);
+                    self.store_block(index, block, true, capture, ts_us, text);
                 }
-                return self.stop(capture, ts_us);
+                return self.stop(capture, ts_us, text);
             }
             _ if !streaming => return Err("missing completion message"),
             Event::Message(_) => return Err("unexpected completion message"),
@@ -111,15 +118,16 @@ impl completion::Completion for Completion {
                 if !self.indexes.insert(index) {
                     return Err("repeated content block");
                 }
-                self.open.insert(index, BlockDraft::new(content_block));
+                self.open
+                    .insert(index, BlockDraft::new(content_block, text));
             }
             Event::ContentBlockDelta { index, delta } => {
                 let block = self.open.get_mut(&index).ok_or("missing content block")?;
-                block.append(delta);
+                block.append(delta, text);
             }
             Event::ContentBlockStop { index } => {
                 let block = self.open.remove(&index).ok_or("missing content block")?;
-                self.store_block(index, block, true, capture, ts_us);
+                self.store_block(index, block, true, capture, ts_us, text);
             }
             Event::MessageDelta {
                 mut delta,
@@ -132,21 +140,26 @@ impl completion::Completion for Completion {
                 self.fields.usage.extend(usage);
                 self.fields.extra.extend([delta, extra]);
             }
-            Event::MessageStop => return self.stop(capture, ts_us),
+            Event::MessageStop => return self.stop(capture, ts_us, text),
         }
         Ok(())
     }
 
     /// Stores the blocks the provider never ended, and reports the first block
     /// of the message that was cut off or malformed.
-    fn finish(&mut self, capture: &mut ParsedCapture, ts_us: i64) -> Result<(), &'static str> {
+    fn finish(
+        &mut self,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        text: &mut ResponseText,
+    ) -> Result<(), &'static str> {
         for (index, block) in std::mem::take(&mut self.open) {
-            self.store_block(index, block, false, capture, ts_us);
+            self.store_block(index, block, false, capture, ts_us, text);
         }
         self.block_error.map_or(Ok(()), Err)
     }
 
-    fn sections(&mut self, _: &mut ParsedCapture) -> Option<Vec<Section>> {
+    fn sections(&mut self, _: &mut ParsedCapture, _: &mut ResponseText) -> Option<Vec<Section>> {
         None
     }
 
@@ -203,9 +216,14 @@ impl completion::Completion for Completion {
 }
 
 impl Completion {
-    fn stop(&mut self, capture: &mut ParsedCapture, ts_us: i64) -> Result<(), &'static str> {
+    fn stop(
+        &mut self,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        text: &mut ResponseText,
+    ) -> Result<(), &'static str> {
         self.stopped = true;
-        self.finish(capture, ts_us)
+        self.finish(capture, ts_us, text)
     }
 
     fn start(&mut self, mut message: Message) -> Result<Option<Vec<Fields>>, &'static str> {
@@ -225,17 +243,24 @@ impl Completion {
     fn store_block(
         &mut self,
         index: usize,
-        block: BlockDraft,
+        mut block: BlockDraft,
         ended: bool,
         capture: &mut ParsedCapture,
         ts_us: i64,
+        text: &mut ResponseText,
     ) {
         if block.malformed {
             self.block_error.get_or_insert(MALFORMED_BLOCK);
         }
-        let contents = block
-            .finish(index, ended)
-            .and_then(|block| block.store(capture).ok_or(MALFORMED_BLOCK));
+        if let Some((kind, piece)) = block.inline.take_pending() {
+            text.append(kind, &piece);
+        }
+        let input = block.input.clone();
+        let mut source = None;
+        let contents = block.finish(index, ended).and_then(|block| {
+            source = text.enabled().then(|| block.source(input));
+            block.store(capture).ok_or(MALFORMED_BLOCK)
+        });
         let contents = match contents {
             Ok(contents) => contents,
             Err(detail) => {
@@ -243,10 +268,14 @@ impl Completion {
                 return;
             }
         };
+        let (source_name, mut source_texts) = source.unwrap_or_default();
+        source_texts.reverse();
         for content in contents {
+            let source_text = source_texts.pop().unwrap_or_default();
             let (name, block) = match content {
                 BlockContent::Section(section) => (None, section),
                 BlockContent::Call(call) => {
+                    text.call(&call, source_text.clone());
                     let section = Section {
                         extra_hash: call.extra_hash.clone(),
                         ..call_section(&call)
@@ -254,6 +283,16 @@ impl Completion {
                     (Some(call.name), section)
                 }
             };
+            text.block(ResponseBlock {
+                ordinal: self.next_ordinal,
+                index: block.provider_index,
+                kind: block.kind.clone(),
+                provider_type: block.provider_type.clone(),
+                content: source_text,
+                id: block.provider_id.clone(),
+                call_id: block.call_id.clone(),
+                name: source_name.clone(),
+            });
             capture.inputs.push(ParsedEvent::ResponseBlock {
                 ts_us,
                 ordinal: self.next_ordinal,
@@ -266,23 +305,51 @@ impl Completion {
 }
 
 impl BlockDraft {
-    fn new(fields: Fields) -> Self {
-        Self {
+    fn new(fields: Fields, text: &mut ResponseText) -> Self {
+        let mut block = Self {
             fields,
             input: None,
+            inline: InlineSplitter::new(InlineThinking::Auto),
             unknown: vec![],
             malformed: false,
+        };
+        for name in ["text", "thinking"] {
+            if let Some(piece) = block.fields.get(name).and_then(Value::as_str) {
+                let piece = piece.to_owned();
+                block.report(name, &piece, text);
+            }
+        }
+        block
+    }
+
+    /// Passes on a piece that belongs to the content of this block.
+    fn report(&mut self, name: &str, piece: &str, text: &mut ResponseText) {
+        if !text.enabled() || self.fields.get("type").and_then(Value::as_str) != Some(name) {
+            return;
+        }
+        match name {
+            "text" => {
+                for (kind, piece) in self.inline.split(piece) {
+                    text.append(kind, &piece);
+                }
+            }
+            "thinking" => text.append("Thinking", piece),
+            _ => {}
         }
     }
 
-    fn append(&mut self, mut delta: Fields) {
+    fn append(&mut self, mut delta: Fields, text: &mut ResponseText) {
         let kind = delta.get("type").and_then(Value::as_str);
         match kind.unwrap_or_default() {
-            "text_delta" => self.append_text("text", &mut delta),
-            "thinking_delta" => self.append_text("thinking", &mut delta),
-            "signature_delta" => self.append_text("signature", &mut delta),
+            "text_delta" => self.append_text("text", &mut delta, text),
+            "thinking_delta" => self.append_text("thinking", &mut delta, text),
+            "signature_delta" => self.append_text("signature", &mut delta, text),
             "input_json_delta" => match take_string(&mut delta, "partial_json") {
-                Some(piece) => self.input.get_or_insert_default().push_str(&piece),
+                Some(piece) => {
+                    let input = self.input.get_or_insert_default();
+                    input.push_str(&piece);
+                    text.append_arguments(&piece, input);
+                }
                 None => self.malformed = true,
             },
             "citations_delta" => {
@@ -304,13 +371,14 @@ impl BlockDraft {
         }
     }
 
-    fn append_text(&mut self, name: &str, delta: &mut Fields) {
+    fn append_text(&mut self, name: &str, delta: &mut Fields, text: &mut ResponseText) {
         let Some(piece) = take_string(delta, name) else {
             self.malformed = true;
             return;
         };
-        let text = take_string(&mut self.fields, name).unwrap_or_default();
-        self.fields.insert(name.into(), (text + &piece).into());
+        self.report(name, &piece, text);
+        let earlier = take_string(&mut self.fields, name).unwrap_or_default();
+        self.fields.insert(name.into(), (earlier + &piece).into());
     }
 
     fn finish(mut self, index: usize, ended: bool) -> Result<ContentBlock, &'static str> {

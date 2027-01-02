@@ -96,8 +96,15 @@ pub(super) async fn run(
             let store = ConversationStore::open(&root)?;
             Ok((store, script::start(scripts, &root)?))
         },
-        move |receiver, (store, model_events)| {
-            threadline_capture::record(receiver, store, retain_raw, inline_thinking, model_events)
+        move |receiver, (store, (events, model_events))| {
+            threadline_capture::record(
+                receiver,
+                store,
+                retain_raw,
+                inline_thinking,
+                events,
+                model_events,
+            )
         },
     )
     .await

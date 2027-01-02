@@ -259,6 +259,58 @@ Scripts can also call:
 - `window_view(text, position)` to shorten long text to its start, the part at a byte
   position and its end.
 
+### Follow the traffic
+
+Scripts also receive the traffic itself, including requests that are not part of a
+conversation. This example reports each tool call and the size of each answer:
+
+```rust
+fn on_tool_call(event) {
+    log("info", `${event.name} ${event.arguments}`);
+}
+
+fn on_response_complete(event) {
+    log("info", `${event.finish_reason} after ${event.completion_tokens} tokens`);
+}
+```
+
+[`scripts/diagnostics.rhai`](scripts/diagnostics.rhai) is a complete script that prints
+requests, tool results, answers and failures as they happen. Run it with
+`--script scripts/diagnostics.rhai`.
+
+| Function | Called when | Fields |
+| --- | --- | --- |
+| `on_exchange_started` | The headers of a request arrived | `headers`, `session_id` |
+| `on_request_complete` | The upload ended or broke off | `body`, `body_issue`, `body_bytes`, `complete` |
+| `on_request_sent` | The whole request was passed to the provider | |
+| `on_upstream_responded` | The headers of the response arrived | `status`, `headers`, `streaming` |
+| `on_response_frame` | A frame of an event stream arrived, or a whole body | `raw` |
+| `on_response_chunk` | A frame added text. A frame without text, or a whole body, gives one chunk of the stream `Raw` | `stream`, `piece`, `assembled`, `raw` |
+| `on_response_block` | A content block of an Anthropic response ended | `ordinal`, `index`, `kind`, `provider_type`, `content`, `id`, `call_id`, `name` |
+| `on_tool_call` | The response ended, once for each call | `index`, `id`, `name`, `arguments` |
+| `on_response_complete` | The response ended | `content`, `thinking`, `finish_reason`, `outcome`, `res_bytes` and the token counts |
+| `on_upstream_failed` | The proxy answered with an error in place of the provider | `error` |
+| `on_exchange_finished` | The exchange ended in any way | `req_bytes`, `res_bytes`, `duration_ms` |
+| `on_event` | Each of these events, after the function above | |
+
+Every event also has `type`, `exchange_id`, `connection_id`, `method`, `path`, `protocol`,
+`emitted_at` and `emitted_at_ms`. Chunks, tool calls and completed responses name the
+response in `response_id`, `response_created` and `served_model`.
+
+`stream` is `Prose`, `Thinking`, `InlineThinking`, `ToolCall` or `Raw`, and `assembled` is
+the text of that stream so far. For a tool call, it is the arguments of that call so far.
+Text arrives as the provider sent it, while the recorded text is normalized.
+
+If the client leaves or the provider breaks off before the response ended, there is no
+`response_complete`, unless the provider had already returned an error or sent invalid data.
+`request_complete` contains the body only if it is valid JSON, because MCP tokens are
+removed from it first. Otherwise `body` is empty and `body_issue` has the reason.
+
+These functions run on a thread of their own, so their `this` is not the one of the
+functions for recorded steps, turns and sessions.
+
+### Script output
+
 Messages and script errors go to stdout. Set `RUST_LOG` to choose the levels, which start at
 `info` by default. Scripts can print prompts and answers, so treat this output as sensitive.
 

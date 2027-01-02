@@ -1,5 +1,5 @@
-//! Runs Rhai scripts that observe what the proxy records. Each script has a
-//! thread of its own, and recording never waits for it.
+//! Runs Rhai scripts that observe what the proxy forwards and records. Each
+//! script has threads of its own, and recording never waits for them.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -8,7 +8,10 @@ use std::thread;
 use anyhow::{Context, Result};
 use rhai::{AST, CallFnOptions, Dynamic, Engine, EvalAltResult, Map, Scope};
 use threadline_capture::ModelEventBus;
+use threadline_capture::events::{EventBus, ExchangeEvent};
 use threadline_store::conversation::{ModelEvent, ModelEventKind};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tracing::{debug, error, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -37,24 +40,71 @@ pub(super) fn read(paths: &[PathBuf]) -> Result<Vec<Script>> {
         .collect()
 }
 
-/// Starts the scripts on the store at `root` and returns the bus that feeds them.
-pub(super) fn start(scripts: Vec<Script>, root: &Path) -> Result<ModelEventBus> {
+/// Starts the scripts on the store at `root` and returns the buses that feed
+/// them. Each bus has a thread and a state of its own in every script.
+pub(super) fn start(scripts: Vec<Script>, root: &Path) -> Result<(EventBus, ModelEventBus)> {
+    let mut exchange_events = EventBus::default();
     let mut model_events = ModelEventBus::default();
     if scripts.is_empty() {
-        return Ok(model_events);
+        return Ok((exchange_events, model_events));
     }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
     for Script { name, source } in scripts {
-        let events = model_events.subscribe();
         let query = ModelQuery::new(root);
-        let name = format!("{name}:model");
-        thread::Builder::new()
-            .name(format!("script-{name}"))
-            .spawn(move || run_model_script(&events, &name, &source, query))
-            .context("start script thread")?;
+        let events = model_events.subscribe();
+        spawn(format!("{name}:model"), {
+            let (source, query) = (source.clone(), query.clone());
+            move |name| run_model_script(&events, name, &source, query)
+        })?;
+        let events = exchange_events.subscribe();
+        spawn(name, move |name| run_script(&events, name, &source, query))?;
     }
-    Ok(model_events)
+    Ok((exchange_events, model_events))
+}
+
+fn spawn(name: String, run: impl FnOnce(&str) + Send + 'static) -> Result<()> {
+    thread::Builder::new()
+        .name(format!("script-{name}"))
+        .spawn(move || run(&name))
+        .context("start script thread")?;
+    Ok(())
+}
+
+fn run_script(events: &Receiver<ExchangeEvent>, name: &str, source: &str, query: ModelQuery) {
+    let mut script = match Runner::load(name, source, query) {
+        Ok(script) => script,
+        Err(err) => {
+            error!(script = name, %err, "script failed to load");
+            return;
+        }
+    };
+    for event in events {
+        let payload = match exchange_payload(&event) {
+            Ok(payload) => payload,
+            Err(err) => {
+                warn!(script = name, error = %err, "event could not be read");
+                continue;
+            }
+        };
+        let kind = payload["type"].to_string();
+        let payload = payload.into();
+        for handler in [&format!("on_{kind}"), "on_event"] {
+            if let Err(err) = script.call(handler, &payload) {
+                warn!(script = name, handler, error = %err, "script error");
+            }
+        }
+    }
+}
+
+fn exchange_payload(event: &ExchangeEvent) -> Result<Map, Box<EvalAltResult>> {
+    let mut map: Map = rhai::serde::to_dynamic(event)?.cast();
+    let time = OffsetDateTime::from(event.emitted_at);
+    let text = time.format(&Rfc3339).map_err(|err| err.to_string())?;
+    map.insert("emitted_at".into(), text.into());
+    let ms = time.unix_timestamp_nanos() / 1_000_000;
+    map.insert("emitted_at_ms".into(), Dynamic::from(ms as i64));
+    Ok(map)
 }
 
 fn run_model_script(events: &Receiver<ModelEvent>, name: &str, source: &str, query: ModelQuery) {

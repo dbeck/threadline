@@ -46,6 +46,35 @@ impl ContentBlock {
         self.fields.get("text")?.as_str()
     }
 
+    /// The name of the block and the text of each part that `store` returns, as
+    /// the provider sent them. `input` holds the streamed input of a call.
+    pub fn source(&self, input: Option<String>) -> (Option<String>, Vec<String>) {
+        let text = |name| self.fields.get(name).and_then(Value::as_str);
+        let contents = match self.provider_type.as_str() {
+            "text" => text::runs(text("text").unwrap_or_default())
+                .into_iter()
+                .filter(|(_, run)| !is_blank(run))
+                .map(|(_, run)| run.to_owned())
+                .collect(),
+            "thinking" => match text("thinking").filter(|text| !is_blank(text)) {
+                Some(text) => vec![text.to_owned()],
+                None => text("signature").map(opaque_block).into_iter().collect(),
+            },
+            "tool_use" => vec![input.filter(|input| !input.is_empty()).unwrap_or_else(|| {
+                match self.fields.get("input") {
+                    None | Some(Value::Null) => "{}".into(),
+                    Some(input) => input.to_string(),
+                }
+            })],
+            _ => {
+                let mut block = self.fields.clone();
+                block.insert("type".into(), self.provider_type.clone().into());
+                vec![Value::Object(block).to_string()]
+            }
+        };
+        (text("name").map(str::to_owned), contents)
+    }
+
     /// Returns nothing for a block without content, and `None` for an invalid one.
     pub fn store(mut self, capture: &mut ParsedCapture) -> Option<Vec<BlockContent>> {
         match self.provider_type.as_str() {

@@ -1,5 +1,6 @@
 use threadline_store::conversation::{ParsedCapture, Section, Usage};
 
+use crate::exchange_events::ResponseText;
 use crate::fields::Fields;
 
 /// Assembles the reply of one provider.
@@ -10,13 +11,23 @@ pub(crate) trait Completion {
         streaming: bool,
         capture: &mut ParsedCapture,
         ts_us: i64,
+        text: &mut ResponseText,
     ) -> Result<(), &'static str>;
 
     /// Stores what is still open when no more data follows.
-    fn finish(&mut self, capture: &mut ParsedCapture, ts_us: i64) -> Result<(), &'static str>;
+    fn finish(
+        &mut self,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        text: &mut ResponseText,
+    ) -> Result<(), &'static str>;
 
     /// Returns `None` if the sections were recorded as they arrived.
-    fn sections(&mut self, capture: &mut ParsedCapture) -> Option<Vec<Section>>;
+    fn sections(
+        &mut self,
+        capture: &mut ParsedCapture,
+        text: &mut ResponseText,
+    ) -> Option<Vec<Section>>;
 
     fn usage(&mut self, capture: &mut ParsedCapture) -> Option<Usage>;
 

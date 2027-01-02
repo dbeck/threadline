@@ -53,7 +53,7 @@ enum Command {
         /// ADDR is a loopback address, 127.0.0.1:8788 by default.
         #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = UI_ADDR, value_parser = browser::ui_addr)]
         ui: Option<SocketAddr>,
-        /// Run a Rhai script that receives the recorded steps, turns and sessions.
+        /// Run a Rhai script that receives the traffic and the recorded conversation.
         /// Repeat --script to run several. Requires --store.
         #[arg(long = "script", value_name = "PATH")]
         scripts: Vec<PathBuf>,

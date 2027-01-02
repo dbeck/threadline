@@ -5,6 +5,7 @@ use threadline_store::conversation::{ParsedCapture, ParsedEvent, Section, Usage}
 
 use super::call::ToolCallDraft;
 use crate::completion::{self, CompletionFields};
+use crate::exchange_events::ResponseText;
 use crate::fields::{Fields, count, detail, store_extras};
 use crate::message::{INCOMPLETE_CALL, call_section};
 use crate::text::{InlineSplitter, InlineThinking};
@@ -70,22 +71,28 @@ impl completion::Completion for Completion {
         streaming: bool,
         capture: &mut ParsedCapture,
         ts_us: i64,
+        text: &mut ResponseText,
     ) -> Result<(), &'static str> {
         if self.fields.provider_error {
             return Ok(());
         }
         // Resolve any repeats after the first finish with the final sections.
         let awaiting_finish = self.fields.finish_reason.is_none();
-        self.collect(data, streaming)?;
+        self.collect(data, streaming, text)?;
         if streaming && awaiting_finish && self.fields.finish_reason.is_some() {
-            self.finish(capture, ts_us)?;
+            self.finish(capture, ts_us, text)?;
         }
         Ok(())
     }
 
     // A call occupies the position of its first fragment, even when other
     // calls and prose arrive before its final argument.
-    fn finish(&mut self, capture: &mut ParsedCapture, ts_us: i64) -> Result<(), &'static str> {
+    fn finish(
+        &mut self,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        text: &mut ResponseText,
+    ) -> Result<(), &'static str> {
         if !self
             .items
             .iter()
@@ -106,6 +113,7 @@ impl completion::Completion for Completion {
                 valid = false;
                 continue;
             }
+            let arguments = draft.arguments().to_owned();
             let Some((mut call, extra)) = draft.store(capture, index) else {
                 valid = false;
                 continue;
@@ -120,14 +128,19 @@ impl completion::Completion for Completion {
             }
             call.extra_hash = store_extras(capture, extra);
             ordered.push(Item::Call(call_section(&call)));
+            text.call(&call, arguments);
             capture.inputs.push(ParsedEvent::ToolCall { ts_us, call });
         }
         self.items = ordered;
         valid.then_some(()).ok_or(INCOMPLETE_CALL)
     }
 
-    fn sections(&mut self, capture: &mut ParsedCapture) -> Option<Vec<Section>> {
-        self.flush_inline();
+    fn sections(
+        &mut self,
+        capture: &mut ParsedCapture,
+        text: &mut ResponseText,
+    ) -> Option<Vec<Section>> {
+        self.flush_inline(text);
         let sections = std::mem::take(&mut self.items)
             .into_iter()
             .filter_map(|item| match item {
@@ -201,7 +214,12 @@ impl Completion {
         }
     }
 
-    fn collect(&mut self, data: &[u8], streaming: bool) -> Result<(), &'static str> {
+    fn collect(
+        &mut self,
+        data: &[u8],
+        streaming: bool,
+        text: &mut ResponseText,
+    ) -> Result<(), &'static str> {
         let mut frame: Frame =
             serde_json::from_slice(data).map_err(|_| "invalid completion data")?;
         let metadata = frame.usage.is_some()
@@ -253,17 +271,17 @@ impl Completion {
             let mut extra = delta.extra;
             let thinking = delta.reasoning_content.or(delta.reasoning).or(delta.think);
             if let Some(piece) = thinking.filter(|s| !s.is_empty()) {
-                self.flush_inline();
-                self.extend("Thinking", &piece, &mut extra);
+                self.flush_inline(text);
+                self.extend("Thinking", &piece, &mut extra, text);
             }
             if let Some(content) = delta.content {
                 for (kind, piece) in self.inline.split(&content) {
-                    self.extend(kind, &piece, &mut extra);
+                    self.extend(kind, &piece, &mut extra, text);
                 }
             }
             if let Some(calls) = delta.tool_calls {
                 for (ordinal, call) in calls.into_iter().enumerate() {
-                    self.collect_call(call, ordinal)?;
+                    self.collect_call(call, ordinal, text)?;
                 }
             }
             if !extra.is_empty() {
@@ -290,10 +308,17 @@ impl Completion {
         Ok(())
     }
 
-    fn extend(&mut self, kind: &'static str, piece: &str, fields: &mut Fields) {
+    fn extend(
+        &mut self,
+        kind: &'static str,
+        piece: &str,
+        fields: &mut Fields,
+        text: &mut ResponseText,
+    ) {
         if piece.is_empty() {
             return;
         }
+        text.append(kind, piece);
         match self.items.last_mut() {
             Some(Item::Text {
                 kind: open,
@@ -317,13 +342,18 @@ impl Completion {
         }
     }
 
-    fn flush_inline(&mut self) {
+    fn flush_inline(&mut self, text: &mut ResponseText) {
         if let Some((kind, piece)) = self.inline.take_pending() {
-            self.extend(kind, &piece, &mut Fields::new());
+            self.extend(kind, &piece, &mut Fields::new(), text);
         }
     }
 
-    fn collect_call(&mut self, delta: ToolCallDraft, ordinal: usize) -> Result<(), &'static str> {
+    fn collect_call(
+        &mut self,
+        delta: ToolCallDraft,
+        ordinal: usize,
+        text: &mut ResponseText,
+    ) -> Result<(), &'static str> {
         let index = delta.index(ordinal);
         if index < 0 {
             return Err("invalid tool call index");
@@ -335,9 +365,13 @@ impl Completion {
             .find(|item| matches!(item, Item::Draft(i, _) if *i == index))
             && delta.continues(draft)
         {
+            let start = draft.arguments().len();
             draft.append(delta);
+            let assembled = draft.arguments();
+            text.append_arguments(&assembled[start..], assembled);
         } else {
-            self.flush_inline();
+            self.flush_inline(text);
+            text.append_arguments(delta.arguments(), delta.arguments());
             self.items.push(Item::Draft(index, delta));
         }
         Ok(())

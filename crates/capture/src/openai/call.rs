@@ -69,6 +69,10 @@ impl ToolCallDraft {
         self.function.extra = delta.function.extra;
     }
 
+    pub fn arguments(&self) -> &str {
+        self.function.arguments.as_deref().unwrap_or_default()
+    }
+
     pub fn incomplete_arguments(&self) -> bool {
         self.function.arguments.as_deref().is_none_or(|args| {
             serde_json::from_str::<serde::de::IgnoredAny>(args).is_err_and(|e| e.is_eof())

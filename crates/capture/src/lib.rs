@@ -1,7 +1,9 @@
 mod anthropic;
 mod completion;
 pub mod decode;
+pub mod events;
 mod exchange;
+mod exchange_events;
 mod fields;
 mod message;
 mod model_events;
@@ -18,6 +20,7 @@ pub use text::InlineThinking;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use events::EventBus;
 use serde_json::{Value, json};
 use threadline_store::conversation::HarnessIdentity;
 use threadline_store::{ConversationStore, EventBlob, EventRecord, raw};
@@ -30,9 +33,12 @@ pub fn record(
     mut store: ConversationStore,
     retain_raw: bool,
     inline_thinking: InlineThinking,
+    events: EventBus,
     mut model_events: ModelEventBus,
 ) -> Result<()> {
-    let mut capture = ExchangeCapture::new(&mut store).with_inline_thinking(inline_thinking);
+    let mut capture = ExchangeCapture::new(&mut store)
+        .with_inline_thinking(inline_thinking)
+        .with_events(events);
     if retain_raw {
         capture = capture.with_raw();
     }

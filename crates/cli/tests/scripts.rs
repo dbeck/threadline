@@ -41,6 +41,8 @@ fn on_model_event(event) {
 }
 "#;
 
+const DIAGNOSTICS: &str = include_str!("../../../scripts/diagnostics.rhai");
+
 struct Run {
     dir: TempDir,
     origin: TcpListener,
@@ -555,6 +557,294 @@ fn on_turn_completed(turn) {
         let log = run.wait("turn.rhai", 1).await?;
         proxy.stop().await?;
         assert_eq!(logged(&log), ["completed true"], "{log}");
+        Ok(())
+    })
+    .await
+}
+
+/// Checks that every expected text is part of a line, in this order.
+fn assert_lines(log: &str, expected: &[&str]) {
+    let mut lines = log.lines();
+    for text in expected {
+        assert!(lines.any(|line| line.contains(text)), "{text} in {log}");
+    }
+}
+
+#[tokio::test]
+async fn the_diagnostics_script_shows_an_exchange_and_each_tool_result_once() -> Result<()> {
+    within(async {
+        let run = Run::new(&[("diagnostics.rhai", DIAGNOSTICS)]).await?;
+        let proxy = run.launch().await?;
+        let request = json!({"messages": [
+            {"role": "user", "content": "list"},
+            {"role": "assistant", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "bash", "arguments": "{}"}
+            }]},
+            {"role": "tool", "content": "total 12\nexample\n", "tool_call_id": "call_1"},
+            {"role": "tool", "content": "some output", "tool_call_id": "call_unknown"}
+        ]});
+        let answer = json!({
+            "id": "answer-1",
+            "choices": [{"finish_reason": "tool_calls", "message": {
+                "content": "final answer", "reasoning_content": "deep thought",
+                "tool_calls": [{"id": "call_2", "function": {"name": "read", "arguments": "{\"a\": 1}"}}]
+            }}],
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+                "completion_tokens_details": {"reasoning_tokens": 2},
+                "prompt_tokens_details": {"cached_tokens": 6}
+            }
+        });
+        for _ in 0..2 {
+            run.send(&proxy, CHAT, &request, &answer).await?;
+        }
+        let log = run.wait("exchange finished", 2).await?;
+        proxy.stop().await?;
+        let size = format!("request POST {CHAT}: {} bytes, complete=true, ", request.to_string().len());
+        assert_lines(&log, &[
+            &size,
+            "tool result bash (call_1): 17 chars: total 12\\nexample\\n",
+            "tool result ? (call_unknown): 11 chars: some output",
+            "upstream response POST /v1/chat/completions status=200 streaming=false latency=",
+            "tool call read({\"a\": 1})",
+            "Raw: ",
+            "response complete POST /v1/chat/completions: content=12 chars, thinking=12 chars",
+            "usage: prompt=10 completion=4 reasoning=2 cached=6 total=14",
+            "--- thinking ---\\ndeep thought",
+            "--- content ---\\nfinal answer",
+            "exchange finished POST /v1/chat/completions: ",
+        ]);
+        assert_lines(&log, &["finish_reason=tool_calls, response=answer-1, outcome=complete"]);
+        assert_eq!(log.matches("tool result ").count(), 2, "{log}");
+        assert!(!log.contains("WARN") && !log.contains("ERROR"), "{log}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_diagnostics_script_shows_provider_tools_and_progress() -> Result<()> {
+    within(async {
+        let run = Run::new(&[("diagnostics.rhai", DIAGNOSTICS)]).await?;
+        let proxy = run.launch().await?;
+        let request = json!({"model": "m", "max_tokens": 9, "messages": roles(&[("user", "hi")])});
+        let answer = json!({
+            "type": "message", "role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "server_tool_use", "id": "s", "name": "web_search", "input": {"q": 1}},
+                {"type": "web_search_tool_result", "tool_use_id": "s", "content": []},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "found"}
+            ]
+        });
+        run.send(&proxy, MESSAGES, &request, &answer).await?;
+        let pieces: String = (0..25)
+            .map(|_| {
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"content": "é "}}]})
+                )
+            })
+            .collect();
+        let request = chat(&[("user", "hi")]).to_string();
+        let wire = format!(
+            "POST {CHAT} HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{request}",
+            request.len()
+        );
+        let mut client = request_at(proxy.addresses[0], wire.as_bytes()).await?;
+        let mut upstream = peer(&run.origin).await?;
+        upstream.read_exact(&mut vec![0; request.len()]).await?;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             {pieces}data: [DONE]\n\n"
+        );
+        upstream.write_all(reply.as_bytes()).await?;
+        drop(upstream);
+        headers(&mut client).await?;
+        let log = run.wait("exchange finished", 2).await?;
+        proxy.stop().await?;
+        assert_lines(
+            &log,
+            &[
+                "provider tool call web_search(",
+                "provider tool result web_search_tool_result: ",
+                "RedactedThinking redacted_thinking: ",
+                "--- content ---\\nfound",
+                "Prose: é ",
+                "Prose: +3 bytes (75 total) é ",
+            ],
+        );
+        assert!(!log.contains("WARN") && !log.contains("ERROR"), "{log}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_failed_request_is_closed_and_its_credential_stays_hidden() -> Result<()> {
+    within(async {
+        let mut run = Run::new(&[
+            ("diagnostics.rhai", DIAGNOSTICS),
+            ("all.rhai", "fn on_event(e) { log(\"info\", `| ${e}`); }"),
+        ])
+        .await?;
+        let proxy = run.launch().await?;
+        let body = r#"{"mcp_servers":[{"authorization_token":"made-up-token"}],"messages":[{"#;
+        let wire = format!(
+            "POST {MESSAGES}?key=made-up-key HTTP/1.1\r\nHost: local\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        // The provider reads the request and closes without an answer.
+        let mut client = request_at(proxy.addresses[0], wire.as_bytes()).await?;
+        let mut upstream = peer(&run.origin).await?;
+        upstream.read_exact(&mut vec![0; body.len()]).await?;
+        drop(upstream);
+        client.read_to_end(&mut Vec::new()).await?;
+        run.wait("exchange finished", 1).await?;
+        // Now nothing listens at the provider's address.
+        run.origin = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = request_at(proxy.addresses[0], wire.as_bytes()).await?;
+        client.read_to_end(&mut Vec::new()).await?;
+        run.wait("exchange finished", 2).await?;
+        let log = run.wait("exchange_finished", 2).await?;
+        proxy.stop().await?;
+        let request = format!(
+            "request POST {MESSAGES}: {} bytes, complete=true, body not shown: invalid JSON",
+            body.len()
+        );
+        assert_lines(
+            &log,
+            &[
+                &request,
+                "upstream failed POST /v1/messages: upstream_headers_unavailable",
+                "exchange finished POST /v1/messages: 0 bytes, total=",
+            ],
+        );
+        assert_lines(
+            &log,
+            &[
+                "complete=false, body not shown: incomplete upload",
+                "upstream failed POST /v1/messages: upstream_connect",
+                "exchange finished POST /v1/messages: 0 bytes, total=",
+            ],
+        );
+        for unwanted in ["script error", "made-up-token", "made-up-key"] {
+            assert!(!log.contains(unwanted), "{unwanted} in {log}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn both_event_families_have_their_own_state_and_callback_order() -> Result<()> {
+    within(async {
+        let script = r#"
+fn on_exchange_started(e) { this.transport = 1; log("info", `| type ${this.keys()}`); }
+fn on_exchange_finished(e) {
+    log("info", `| finished ${this.keys()} ${e.emitted_at.contains("T")} ${type_of(e.emitted_at_ms)}`);
+}
+fn on_event(e) {
+    if e.type == "exchange_started" { log("info", "| event exchange_started"); }
+    if e.type == "response_frame" { log("info", `| raw ${type_of(e.raw)}`); }
+}
+fn on_step_completed(step) { this.model = 1; }
+fn on_turn_completed(turn) { log("info", `| turn ${this.keys()}`); }
+"#;
+        let run = Run::new(&[("both.rhai", script)]).await?;
+        let proxy = run.launch().await?;
+        run.send(&proxy, CHAT, &chat(&[("user", "hi")]), &stop("answer"))
+            .await?;
+        run.wait("| turn", 1).await?;
+        let log = run.wait("| finished", 1).await?;
+        proxy.stop().await?;
+        let plain = log.replace('"', "");
+        let (turn, transport): (Vec<_>, Vec<_>) =
+            logged(&plain).into_iter().partition(|line| line.starts_with("turn"));
+        assert_eq!(turn, ["turn [model]"]);
+        assert_eq!(
+            transport,
+            [
+                "type [transport]",
+                "event exchange_started",
+                "raw blob",
+                "finished [transport] true i64"
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn slow_and_failing_transport_callbacks_delay_nothing() -> Result<()> {
+    within(async {
+        let run = Run::new(&[
+            ("failing.rhai", "fn on_event(e) { throw \"boom\"; }"),
+            ("slow.rhai", "fn on_event(e) { sleep(3600); }"),
+            ("events.rhai", EVENTS),
+        ])
+        .await?;
+        let proxy = run.launch().await?;
+        for count in 1..=2 {
+            run.send(&proxy, CHAT, &chat(&[("user", "hi")]), &stop("answer"))
+                .await?;
+            run.wait("| turn_completed", count).await?;
+        }
+        // Each of the eight events of an exchange fails on its own.
+        let log = run.wait("script error", 16).await?;
+        proxy.stop().await?;
+        let error = log.lines().find(|line| line.contains("script error"));
+        let error = error.context("no error")?;
+        assert!(
+            error.contains("failing.rhai") && error.contains("boom"),
+            "{error}"
+        );
+        let verified = threadline_store::verify(run.dir.path().join("store"))?;
+        assert!(verified.problems.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn different_tool_results_with_one_id_or_name_are_each_shown_once() -> Result<()> {
+    within(async {
+        let run = Run::new(&[("diagnostics.rhai", DIAGNOSTICS)]).await?;
+        let proxy = run.launch().await?;
+        let call = |name: &str, result: &str| {
+            json!({"messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": name, "arguments": "{}"}
+                }]},
+                {"role": "tool", "content": result, "tool_call_id": "call_1"}
+            ]})
+        };
+        let functions = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "function", "name": "get", "content": "one"},
+            {"role": "function", "name": "get", "content": "two"}
+        ]});
+        for _ in 0..2 {
+            for request in [&functions, &call("read", "AAA"), &call("write", "BBB")] {
+                run.send(&proxy, CHAT, request, &stop("ok")).await?;
+            }
+        }
+        let log = run.wait("exchange finished", 6).await?;
+        proxy.stop().await?;
+        assert_lines(
+            &log,
+            &[
+                "tool result get (): 3 chars: one",
+                "tool result get (): 3 chars: two",
+                "tool result read (call_1): 3 chars: AAA",
+                "tool result write (call_1): 3 chars: BBB",
+            ],
+        );
+        assert_eq!(log.matches("tool result ").count(), 4, "{log}");
         Ok(())
     })
     .await

@@ -6,7 +6,9 @@ use threadline_transport::events::{ContentHeaders, Protocol, ResponseHeaders};
 
 use crate::completion::Completion;
 use crate::decode::ContentEncoding;
+use crate::events::{self, Event};
 use crate::exchange::{DecodedBody, unparsed};
+use crate::exchange_events::ExchangeEvents;
 use crate::fields::store_extras;
 use crate::sse::SseParser;
 use crate::text::InlineThinking;
@@ -38,6 +40,7 @@ impl ResponseHead {
         content: &ContentHeaders,
         capture: &mut ParsedCapture,
         ts_us: i64,
+        events: &mut ExchangeEvents,
     ) -> Self {
         let streaming = content
             .content_type
@@ -51,11 +54,23 @@ impl ResponseHead {
                     .eq_ignore_ascii_case("text/event-stream")
             });
         let coding = ContentEncoding::from_headers(content).ok();
+        let content_encoding = coding.as_ref().and_then(ContentEncoding::normalized);
+        events.response_started();
+        events.push(Event::UpstreamResponded {
+            status,
+            headers: events::ResponseHeaders {
+                provider_request_id: headers.provider_request_id.clone(),
+                lb_request_id: headers.lb_request_id.clone(),
+                provider_receive_time: headers.provider_receive_time.clone(),
+                content_encoding: content_encoding.clone(),
+            },
+            streaming,
+        });
         capture.inputs.push(ParsedEvent::UpstreamResponded {
             ts_us,
             status,
             streaming,
-            content_encoding: coding.as_ref().and_then(ContentEncoding::normalized),
+            content_encoding,
             provider_request_id: headers.provider_request_id.clone(),
             lb_request_id: headers.lb_request_id.clone(),
             provider_receive_time: headers.provider_receive_time.clone(),
@@ -119,7 +134,18 @@ impl Response {
         }
     }
 
-    pub fn push(&mut self, bytes: &[u8], capture: &mut ParsedCapture, ts_us: i64) {
+    /// Whether the body arrives in frames. Scripts get any other body as a whole.
+    pub fn has_frames(&self) -> bool {
+        self.stream.is_some() && !self.rejected && !self.bodyless
+    }
+
+    pub fn push(
+        &mut self,
+        bytes: &[u8],
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        events: &mut ExchangeEvents,
+    ) {
         self.bytes += bytes.len() as i64;
         if self.provider_error() {
             return;
@@ -128,19 +154,29 @@ impl Response {
             return;
         };
         let invalid = decoder.write_all(bytes).is_err();
-        self.feed_stream(capture, ts_us);
+        self.feed_stream(capture, ts_us, false, events);
         if invalid {
             self.damage(capture, ts_us, "invalid response encoding");
         }
     }
 
-    fn feed_stream(&mut self, capture: &mut ParsedCapture, ts_us: i64) {
+    fn feed_stream(
+        &mut self,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        end: bool,
+        events: &mut ExchangeEvents,
+    ) {
         let Some(stream) = &mut self.stream else {
             return;
         };
         let completion = &mut self.completion;
-        let result = stream.feed(&self.decoded.0.take(), |data| {
-            completion.parse(data, true, capture, ts_us)
+        let result = stream.feed(&self.decoded.0.take(), end, |raw, data| {
+            let result = data.map_or(Ok(()), |data| {
+                completion.parse(data, true, capture, ts_us, &mut events.text)
+            });
+            events.frame(raw, completion.fields());
+            result
         });
         if let Err(detail) = result {
             self.damage(capture, ts_us, detail);
@@ -161,16 +197,23 @@ impl Response {
         !self.compressed && !self.provider_error() && self.stream.is_some() && self.ended()
     }
 
-    pub fn finish(mut self, capture: &mut ParsedCapture, ts_us: i64, failed: bool) -> Vec<Section> {
+    pub fn finish(
+        mut self,
+        capture: &mut ParsedCapture,
+        ts_us: i64,
+        failed: bool,
+        events: &mut ExchangeEvents,
+    ) -> Vec<Section> {
         if self.bodyless && self.bytes == 0 && !self.provider_error() {
             return Vec::new();
         }
-        if !failed
-            && !self.provider_error()
+        if failed {
+            self.feed_stream(capture, ts_us, true, events);
+        } else if !self.provider_error()
             && let Some(decoder) = self.decoder.take()
         {
             let invalid = decoder.finish().is_err();
-            self.feed_stream(capture, ts_us);
+            self.feed_stream(capture, ts_us, true, events);
             if invalid {
                 self.damage(capture, ts_us, "incomplete response encoding");
             } else if let Some(stream) = &self.stream {
@@ -181,20 +224,34 @@ impl Response {
                 } else if !self.ended() && !finished && !self.provider_error() {
                     self.damage(capture, ts_us, "missing stream completion");
                 }
-            } else if let Err(detail) =
-                self.completion
-                    .parse(&self.decoded.0.take(), false, capture, ts_us)
-            {
-                self.damage(capture, ts_us, detail);
+            } else {
+                let body = self.decoded.0.take();
+                let text = &mut events.text;
+                if let Err(detail) = self.completion.parse(&body, false, capture, ts_us, text) {
+                    self.damage(capture, ts_us, detail);
+                }
             }
         }
         let interrupted = failed || self.damaged || self.provider_error();
-        if let Err(detail) = self.completion.finish(capture, ts_us)
+        if let Err(detail) = self.completion.finish(capture, ts_us, &mut events.text)
             && !interrupted
         {
             self.damage(capture, ts_us, detail);
         }
-        let sections = self.completion.sections(capture);
+        let sections = self.completion.sections(capture, &mut events.text);
+        if let Some(stream) = &self.stream {
+            let rest = if failed { &[] } else { stream.rest() };
+            events.end_stream(rest, self.completion.fields());
+        } else {
+            events.text.clear_pieces();
+        }
+        events.blocks();
+        events.tool_calls(self.completion.fields());
+        if let Some(body) = events.take_whole_body()
+            && !failed
+        {
+            events.send_whole_body(&body, (&*self.completion.fields()).into());
+        }
         let missing = sections.as_ref().is_some_and(Vec::is_empty);
         let sections = sections.unwrap_or_default();
         let outcome = if self.provider_error() {
@@ -211,6 +268,7 @@ impl Response {
         };
         let usage = self.completion.usage(capture);
         let fields = std::mem::take(self.completion.fields());
+        events.response_complete(&fields, usage.clone(), outcome.clone(), self.bytes);
         let extra_hash = store_extras(capture, fields.extra);
         capture.inputs.push(ParsedEvent::ResponseComplete {
             ts_us,
